@@ -585,6 +585,8 @@ class RoundtableStore:
         source: str = "owner",
         requester: str | None = None,
         expected_controller_url: str | None = None,
+        expected_seat_id: str | None = None,
+        expected_seat_key_hash: str | None = None,
     ) -> dict[str, Any]:
         now = _iso(_now())
         cleaned_source = "controller" if (source or "").strip().lower() == "controller" else "owner"
@@ -592,16 +594,23 @@ class RoundtableStore:
         default_reason = "Controller activated Stop All" if cleaned_source == "controller" else "Operator activated Stop All"
         cleaned_reason = (reason or "").strip()[:200] or default_reason
         ignored_stale_controller = False
+        seat_auth_error: Exception | None = None
         stopped_rooms = 0
         cancelled_jobs = 0
         with self._tx() as connection:
             self._ensure_state_row(connection, now)
             state = self._read_swarmlite_state(connection)
-            if expected_controller_url is not None and (
+            if expected_seat_id is not None and expected_seat_key_hash is not None:
+                seat_row = connection.execute(
+                    "SELECT key_hash FROM roundtable_seats WHERE id = ?",
+                    (expected_seat_id,),
+                ).fetchone()
+                seat_auth_error = self._verify_seat_key_in_tx(seat_row, expected_seat_key_hash)
+            if seat_auth_error is None and expected_controller_url is not None and (
                 not state["controller_enabled"] or state["controller_url"] != expected_controller_url
             ):
                 ignored_stale_controller = True
-            else:
+            if seat_auth_error is None and not ignored_stale_controller:
                 connection.execute(
                     """
                     UPDATE swarmlite_state
@@ -635,6 +644,9 @@ class RoundtableStore:
                     """,
                     (now,),
                 ).rowcount
+
+        if seat_auth_error is not None:
+            raise seat_auth_error
 
         if ignored_stale_controller:
             self._log_event(
@@ -768,33 +780,37 @@ class RoundtableStore:
         slug: str | None = None,
         reason: str | None = None,
         expected_controller_url: str | None = None,
+        expected_seat_key_hash: str | None = None,
     ) -> dict[str, Any]:
         now = _iso(_now())
         cleaned_reason = (reason or "").strip()[:200] or "Revoked by controller"
         ignored_stale_controller = False
+        seat_auth_error: Exception | None = None
         row = None
         cancelled = 0
         with self._tx() as connection:
-            if expected_controller_url is not None:
+            if seat_id:
+                row = connection.execute("SELECT * FROM roundtable_seats WHERE id = ?", (seat_id,)).fetchone()
+            elif room_id and slug:
+                row = connection.execute(
+                    "SELECT * FROM roundtable_seats WHERE room_id = ? AND slug = ?",
+                    (room_id, slug.strip().lower()),
+                ).fetchone()
+            elif slug:
+                row = connection.execute(
+                    "SELECT * FROM roundtable_seats WHERE slug = ? ORDER BY created_at DESC LIMIT 1",
+                    (slug.strip().lower(),),
+                ).fetchone()
+            else:
+                raise RoundtableError("seat_id or slug is required to revoke an agent")
+
+            if expected_seat_key_hash is not None:
+                seat_auth_error = self._verify_seat_key_in_tx(row, expected_seat_key_hash)
+            if seat_auth_error is None and expected_controller_url is not None:
                 state = self._read_swarmlite_state(connection)
                 if not state["controller_enabled"] or state["controller_url"] != expected_controller_url:
                     ignored_stale_controller = True
-            if not ignored_stale_controller:
-                if seat_id:
-                    row = connection.execute("SELECT * FROM roundtable_seats WHERE id = ?", (seat_id,)).fetchone()
-                elif room_id and slug:
-                    row = connection.execute(
-                        "SELECT * FROM roundtable_seats WHERE room_id = ? AND slug = ?",
-                        (room_id, slug.strip().lower()),
-                    ).fetchone()
-                elif slug:
-                    row = connection.execute(
-                        "SELECT * FROM roundtable_seats WHERE slug = ? ORDER BY created_at DESC LIMIT 1",
-                        (slug.strip().lower(),),
-                    ).fetchone()
-                else:
-                    raise RoundtableError("seat_id or slug is required to revoke an agent")
-
+            if seat_auth_error is None and not ignored_stale_controller:
                 if row is None:
                     raise RoundtableNotFound("Seat not found")
 
@@ -824,6 +840,9 @@ class RoundtableStore:
                     f"@{row['slug']} was revoked ({cleaned_reason}). Cancelled {cancelled} open job(s).",
                     None,
                 )
+
+        if seat_auth_error is not None:
+            raise seat_auth_error
 
         if ignored_stale_controller:
             self._log_event(
@@ -2147,6 +2166,8 @@ class RoundtableStore:
                     notice=f"Local controller is not configured; @{seat['slug']} was not started.",
                     expected_controller_url=None,
                     require_controller_unconfigured=True,
+                    expected_seat_id=seat["id"],
+                    expected_seat_key_hash=key_hash,
                 )
                 if cancelled:
                     self._log_event(
@@ -2181,6 +2202,8 @@ class RoundtableStore:
                         source="controller",
                         requester="controller",
                         expected_controller_url=consulted_url,
+                        expected_seat_id=seat["id"],
+                        expected_seat_key_hash=key_hash,
                     )
                     if stop_res.get("applied", True):
                         raise RoundtableLocked(f"Controller activated Stop All: {decision['reason']}")
@@ -2190,6 +2213,7 @@ class RoundtableStore:
                         seat_id=seat["id"],
                         reason=decision["reason"],
                         expected_controller_url=consulted_url,
+                        expected_seat_key_hash=key_hash,
                     )
                     if revoke_res.get("applied", True):
                         raise RoundtableForbidden(f"Agent seat revoked by controller: {decision['reason']}")
@@ -2202,6 +2226,8 @@ class RoundtableStore:
                     reason=code,
                     notice=f"Local controller refused starting @{seat['slug']} ({decision['reason']}).",
                     expected_controller_url=consulted_url,
+                    expected_seat_id=seat["id"],
+                    expected_seat_key_hash=key_hash,
                 )
                 if not cancelled:
                     self._log_event(
@@ -2327,28 +2353,42 @@ class RoundtableStore:
         notice: str,
         expected_controller_url: str | None = None,
         require_controller_unconfigured: bool = False,
+        expected_seat_id: str | None = None,
+        expected_seat_key_hash: str | None = None,
     ) -> bool:
         now_iso = _iso(_now())
+        seat_auth_error: Exception | None = None
+        cancelled = False
         with self._tx() as connection:
-            if expected_controller_url is not None or require_controller_unconfigured:
-                state = self._read_swarmlite_state(connection)
-                if not state["controller_enabled"]:
-                    return False
-                if require_controller_unconfigured and state["controller_url"] is not None:
-                    return False
-                if expected_controller_url is not None and state["controller_url"] != expected_controller_url:
-                    return False
-            updated = connection.execute(
-                """
-                UPDATE roundtable_jobs
-                SET status = 'cancelled', reason = ?, claim_hash = NULL, note = NULL, updated_at = ?
-                WHERE id = ? AND status = 'pending'
-                """,
-                (reason[:120], now_iso, job_id),
-            ).rowcount
-            if updated:
-                self._insert_message(connection, room_id, "system", None, "Roundtable", notice, trigger_id)
-            return bool(updated)
+            if expected_seat_id is not None and expected_seat_key_hash is not None:
+                seat_row = connection.execute(
+                    "SELECT key_hash FROM roundtable_seats WHERE id = ?",
+                    (expected_seat_id,),
+                ).fetchone()
+                seat_auth_error = self._verify_seat_key_in_tx(seat_row, expected_seat_key_hash)
+            if seat_auth_error is None:
+                if expected_controller_url is not None or require_controller_unconfigured:
+                    state = self._read_swarmlite_state(connection)
+                    if not state["controller_enabled"]:
+                        return False
+                    if require_controller_unconfigured and state["controller_url"] is not None:
+                        return False
+                    if expected_controller_url is not None and state["controller_url"] != expected_controller_url:
+                        return False
+                updated = connection.execute(
+                    """
+                    UPDATE roundtable_jobs
+                    SET status = 'cancelled', reason = ?, claim_hash = NULL, note = NULL, updated_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (reason[:120], now_iso, job_id),
+                ).rowcount
+                if updated:
+                    self._insert_message(connection, room_id, "system", None, "Roundtable", notice, trigger_id)
+                cancelled = bool(updated)
+        if seat_auth_error is not None:
+            raise seat_auth_error
+        return cancelled
 
     @staticmethod
     def _public_message(row: sqlite3.Row) -> dict[str, Any]:

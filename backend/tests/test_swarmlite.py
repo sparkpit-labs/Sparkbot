@@ -1517,3 +1517,92 @@ def test_v4_fix4_audits_concurrent_cap_refusal_from_final_transaction(
         assert len(refusals) == 1
     finally:
         controller.stop()
+
+
+def test_v5_fix1_polling_key_rotation_blocks_denial_stop_all_and_revoke(
+    client: TestClient, data_dir: Path
+) -> None:
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True, "controller_timeout_ms": 2000},
+            headers=OWNER,
+        )
+        room = make_room(client)
+        current_seat = make_seat(client, room["id"], "rot-branch", "Rotate Branch")
+        client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@rot-branch check"}, headers=OWNER)
+
+        latest_seat: dict = {"seat": current_seat}
+
+        def rotate_during_job_start(payload: dict) -> None:
+            if payload.get("event") == "job_start":
+                resp = client.post(
+                    f"/roundtable/rooms/{room['id']}/seats/{current_seat['id']}/rotate",
+                    headers=OWNER,
+                )
+                assert resp.status_code == 200
+                latest_seat["seat"] = resp.json()
+
+        controller.on_authorize = rotate_during_job_start
+
+        # 1. Denial branch: rotated key must fail with 401 and leave the job pending.
+        controller.allow = False
+        controller.revoke = False
+        controller.stop_all = False
+        controller.reason = "denied mid-rotation"
+        stale = latest_seat["seat"]
+        deny_resp = client.get("/roundtable/seat/jobs/next", headers=seat_headers(stale))
+        assert deny_resp.status_code == 401
+        assert latest_seat["seat"]["key"] != stale["key"]
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            statuses = [r[0] for r in db.execute("SELECT status FROM roundtable_jobs WHERE seat_id = ?", (current_seat["id"],)).fetchall()]
+        assert statuses == ["pending"]
+
+        # 2. Inline revoke branch: rotated key must fail with 401 without revoking the seat or cancelling the job.
+        controller.allow = False
+        controller.revoke = True
+        controller.stop_all = False
+        controller.reason = "revoke mid-rotation"
+        stale = latest_seat["seat"]
+        revoke_resp = client.get("/roundtable/seat/jobs/next", headers=seat_headers(stale))
+        assert revoke_resp.status_code == 401
+        assert latest_seat["seat"]["key"] != stale["key"]
+        assert client.get("/roundtable/seat/me", headers=seat_headers(latest_seat["seat"])).status_code == 200
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            statuses = [r[0] for r in db.execute("SELECT status FROM roundtable_jobs WHERE seat_id = ?", (current_seat["id"],)).fetchall()]
+        assert statuses == ["pending"]
+
+        # 3. Inline Stop All branch: rotated key must fail with 401 without activating Stop All or cancelling the job.
+        controller.allow = False
+        controller.revoke = False
+        controller.stop_all = True
+        controller.reason = "stop_all mid-rotation"
+        stale = latest_seat["seat"]
+        stop_resp = client.get("/roundtable/seat/jobs/next", headers=seat_headers(stale))
+        assert stop_resp.status_code == 401
+        assert latest_seat["seat"]["key"] != stale["key"]
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
+        assert client.get(f"/roundtable/rooms/{room['id']}", headers=OWNER).json()["paused"] is False
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            statuses = [r[0] for r in db.execute("SELECT status FROM roundtable_jobs WHERE seat_id = ?", (current_seat["id"],)).fetchall()]
+        assert statuses == ["pending"]
+
+        # 4. Direct owner/controller Stop All and revoke endpoints continue to work normally.
+        controller.on_authorize = None
+        assert client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "direct stop", "source": "controller"},
+            headers=OWNER,
+        ).status_code == 200
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is True
+        assert client.post("/roundtable/resume-all", headers=OWNER).status_code == 200
+        assert client.post(
+            "/roundtable/swarmlite/revoke",
+            json={"seat_id": current_seat["id"], "reason": "direct revoke"},
+            headers=OWNER,
+        ).status_code == 200
+        assert client.get("/roundtable/seat/me", headers=seat_headers(latest_seat["seat"])).status_code == 401
+    finally:
+        controller.stop()
