@@ -252,14 +252,17 @@ def test_swarmlite_full_acceptance_in_local_and_server_modes(mode: str, tmp_path
         )
         assert code == 409 and "Agent cap reached" in cap_err["detail"]
 
-        # S6: Tool limits enforce -> observe -> off.
+        # S6: Tool limits enforce -> observe -> off (both direct backend seat ops and /tools/check).
         off_auth = {"Content-Type": "application/json", "Authorization": f"Bearer {s_off['key']}"}
+        assert _call(base, "GET", "/roundtable/seat/messages", headers=off_auth)[0] == 200
+        assert _call(base, "POST", "/roundtable/seat/messages", {"content": "blocked direct"}, off_auth)[0] == 403
         assert _call(base, "POST", "/roundtable/seat/tools/check", {"tool_name": "roundtable_read"}, off_auth)[0] == 200
         assert _call(base, "POST", "/roundtable/seat/tools/check", {"tool_name": "roundtable_post"}, off_auth)[0] == 403
 
         assert _call(base, "PATCH", f"/roundtable/rooms/{room_id}/seats/{s_off['id']}", {"tool_limit_mode": "observe"}, OWNER_HEADERS)[0] == 200
         code, obs = _call(base, "POST", "/roundtable/seat/tools/check", {"tool_name": "roundtable_post"}, off_auth)
         assert code == 200 and obs["allowed"] is True and obs["decision"] == "observed"
+        assert _call(base, "POST", "/roundtable/seat/messages", {"content": "observed direct"}, off_auth)[0] == 201
 
         assert _call(base, "PATCH", f"/roundtable/rooms/{room_id}/seats/{s_off['id']}", {"tool_limit_mode": "off"}, OWNER_HEADERS)[0] == 200
         code, skipped = _call(base, "POST", "/roundtable/seat/tools/check", {"tool_name": "roundtable_post"}, off_auth)
@@ -296,10 +299,12 @@ def test_swarmlite_full_acceptance_in_local_and_server_modes(mode: str, tmp_path
         # Verify S4 off switch survived restart.
         assert _call(base, "GET", "/roundtable/seat/me", headers=off_auth)[0] == 403
 
-        # Verify S5 Stop All stops rooms + notifies test controller + survives restart + Resume restores.
+        # Verify S5 Stop All stops rooms + notifies test controller (alongside per-agent expiry stop) + survives restart + Resume restores.
         code, stop_res = _call(base, "POST", "/roundtable/stop-all", {"reason": f"{mode} stop"}, OWNER_HEADERS)
         assert code == 200 and stop_res["stopped_all"] is True and stop_res["controller_notified"] is True
-        assert len(controller.stops) == 1
+        assert [s["event"] for s in controller.stops] == ["agent_stop", "stop_all"]
+        assert controller.stops[0]["reason"] == "expired"
+        assert controller.stops[1]["scope"] == "all"
 
         backend.stop()
         backend.start()

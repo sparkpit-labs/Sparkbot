@@ -2,16 +2,18 @@
 
 All controls default to off/unlimited so existing behavior stays unchanged when
 no settings are configured. Activity events reuse CommandCenterSafetyEngine's
-hash-chained JSONL audit log in ``SPARKBOT_DATA_DIR`` rather than introducing a
-parallel memory system.
+hash-chained JSONL audit log in ``SPARKBOT_DATA_DIR`` through a single
+coordinated writer rather than introducing a parallel memory system.
 
 MIT License (see repository root LICENSE).
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +23,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.core.command_center import (
+    _AUDIT_FILE_LOCK,
     CommandCenterSafetyEngine,
     command_center_safety_engine,
 )
@@ -32,9 +35,15 @@ DEFAULT_CONTROLLER_TIMEOUT_MS = 2000
 MIN_CONTROLLER_TIMEOUT_MS = 100
 MAX_CONTROLLER_TIMEOUT_MS = 15000
 
+_COORDINATED_AUDIT_ENGINES: dict[Path, CommandCenterSafetyEngine] = {}
+
 
 class SwarmliteError(ValueError):
     """Invalid swarmlite configuration or request."""
+
+
+class ControllerRedirectBlocked(SwarmliteError):
+    """Raised when a local controller attempts to redirect a request."""
 
 
 def _parse_bool_env(name: str) -> bool | None:
@@ -108,6 +117,29 @@ def validate_local_controller_url(url: str) -> str:
     return cleaned
 
 
+def verify_loopback_destination(url: str) -> str:
+    """Validate URL syntax and confirm every resolved IP address is loopback."""
+    validated = validate_local_controller_url(url)
+    parsed = urllib.parse.urlparse(validated)
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise SwarmliteError(f"Could not resolve local controller host '{host}'") from error
+    if not infos:
+        raise SwarmliteError(f"Local controller host '{host}' resolved to no addresses")
+    for info in infos:
+        raw_ip = info[4][0].split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError as error:
+            raise SwarmliteError(f"Invalid resolved controller address '{raw_ip}'") from error
+        if not addr.is_loopback:
+            raise SwarmliteError(f"Controller host '{host}' resolved to non-loopback address")
+    return validated
+
+
 def validate_tool_limit_mode(mode: str) -> str:
     cleaned = (mode or "").strip().lower()
     if cleaned not in VALID_TOOL_LIMIT_MODES:
@@ -129,7 +161,7 @@ def normalize_allowed_tools(tools: list[str] | None) -> list[str]:
     return normalized
 
 
-# -- Activity log (reuses CommandCenterSafetyEngine) -------------------------
+# -- Activity log (coordinated single writer on CommandCenterSafetyEngine) ---
 
 
 def audit_file_path(data_dir: Path) -> Path:
@@ -139,13 +171,21 @@ def audit_file_path(data_dir: Path) -> Path:
     return (data_dir / SWARMLITE_AUDIT_FILENAME).resolve()
 
 
-def _load_audit_engine(data_dir: Path) -> CommandCenterSafetyEngine:
+def _coordinated_audit_engine(data_dir: Path) -> tuple[CommandCenterSafetyEngine, bool]:
+    """Return ``(engine, is_singleton)`` sharing one writer per audit file path."""
     path = audit_file_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    return CommandCenterSafetyEngine(
-        audit_file=str(path),
-        audit_signing_key=os.getenv("COMMAND_CENTER_AUDIT_SIGNING_KEY"),
-    )
+    singleton_file = command_center_safety_engine._audit_file
+    if singleton_file is not None and singleton_file.expanduser().resolve() == path:
+        return command_center_safety_engine, True
+    signing_key = os.getenv("COMMAND_CENTER_AUDIT_SIGNING_KEY")
+    engine = _COORDINATED_AUDIT_ENGINES.get(path)
+    if engine is None:
+        engine = CommandCenterSafetyEngine(audit_file=str(path), audit_signing_key=signing_key)
+        _COORDINATED_AUDIT_ENGINES[path] = engine
+    else:
+        engine.audit_signing_key = signing_key
+    return engine, False
 
 
 def record_activity_event(
@@ -159,26 +199,11 @@ def record_activity_event(
     feature: str = "roundtable",
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Record a swarmlite activity event in the existing CommandCenterSafetyEngine log."""
+    """Record a swarmlite activity event through the coordinated CommandCenterSafetyEngine writer."""
     action_id = f"swarmlite-{uuid4().hex[:12]}"
-    engine = _load_audit_engine(data_dir)
-    event = engine.record_event(
-        action_id=action_id,
-        action_name=action_name,
-        action_class=action_class,
-        feature=feature,
-        decision_code=decision_code,
-        message=message,
-        allowed=allowed,
-        tenant_id="local",
-        user_id="roundtable",
-        payload=payload,
-    )
-    # Mirror into the in-process command_center singleton if it does not point
-    # to a separate test audit file so /operator/command-center/audit sees it too.
-    singleton_file = command_center_safety_engine._audit_file
-    if singleton_file is None:
-        command_center_safety_engine.record_event(
+    with _AUDIT_FILE_LOCK:
+        engine, is_singleton = _coordinated_audit_engine(data_dir)
+        event = engine.record_event(
             action_id=action_id,
             action_name=action_name,
             action_class=action_class,
@@ -190,6 +215,22 @@ def record_activity_event(
             user_id="roundtable",
             payload=payload,
         )
+        # Mirror into the in-process singleton only when it is in-memory only
+        # (no audit file) so /operator/command-center/audit sees events without
+        # creating a second file writer.
+        if not is_singleton and command_center_safety_engine._audit_file is None:
+            command_center_safety_engine.record_event(
+                action_id=action_id,
+                action_name=action_name,
+                action_class=action_class,
+                feature=feature,
+                decision_code=decision_code,
+                message=message,
+                allowed=allowed,
+                tenant_id="local",
+                user_id="roundtable",
+                payload=payload,
+            )
     return asdict(event)
 
 
@@ -223,23 +264,51 @@ def list_activity_events(
     return records[-limit:]
 
 
-# -- Local-only optional controller hook -------------------------------------
+# -- Local-only optional controller hook (no redirects, loopback verified) ---
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ControllerRedirectBlocked(f"Controller redirects are not permitted (HTTP {code})")
+
+
+class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        verify_loopback_destination(req.full_url)
+        return super().http_open(req)
+
+
+class _LoopbackHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        verify_loopback_destination(req.full_url)
+        return super().https_open(req)
 
 
 class LocalControllerHook:
-    """Calls a local loopback controller when enabled. Fails closed on start."""
+    """Calls a local loopback controller when enabled.
+
+    Never follows HTTP redirects, never uses system proxies, verifies that the
+    final destination resolves strictly to loopback before opening a socket,
+    and fails closed on any invalid or unreachable destination.
+    """
 
     def __init__(self, url: str, timeout_ms: int = DEFAULT_CONTROLLER_TIMEOUT_MS) -> None:
         self.url = validate_local_controller_url(url)
         bounded = max(MIN_CONTROLLER_TIMEOUT_MS, min(int(timeout_ms), MAX_CONTROLLER_TIMEOUT_MS))
         self.timeout_seconds = bounded / 1000.0
-        # Never send loopback controller traffic through system proxies.
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            _LoopbackHTTPHandler(),
+            _LoopbackHTTPSHandler(),
+        )
 
     def _post(self, path: str, body: dict[str, Any]) -> tuple[int, Any]:
+        target_url = f"{self.url}{path}"
+        verify_loopback_destination(target_url)
         encoded = json.dumps(body, ensure_ascii=True).encode("utf-8")
         request = urllib.request.Request(
-            f"{self.url}{path}",
+            target_url,
             data=encoded,
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             method="POST",
@@ -260,51 +329,83 @@ class LocalControllerHook:
     def authorize_start(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Request start approval from the local controller.
 
-        Returns ``{"allowed": bool, "reachable": bool, "revoke": bool, "reason": str}``.
-        Any non-200 response, missing allow flag, or timeout/connection failure
-        refuses the start (fail-closed) without raising an unhandled exception.
+        Returns ``{"allowed": bool, "reachable": bool, "revoke": bool, "stop_all": bool, "reason": str}``.
+        Any redirect, non-loopback resolution, non-200 response, missing allow
+        flag, or timeout/connection failure refuses the start (fail-closed)
+        without raising an unhandled exception.
         """
         try:
             status_code, data = self._post("/authorize", payload)
+        except ControllerRedirectBlocked as error:
+            return {
+                "allowed": False,
+                "reachable": True,
+                "revoke": False,
+                "stop_all": False,
+                "reason": str(error),
+            }
+        except SwarmliteError as error:
+            return {
+                "allowed": False,
+                "reachable": False,
+                "revoke": False,
+                "stop_all": False,
+                "reason": str(error),
+            }
         except (urllib.error.URLError, TimeoutError, OSError):
             return {
                 "allowed": False,
                 "reachable": False,
                 "revoke": False,
+                "stop_all": False,
                 "reason": "Local controller did not respond",
+            }
+        if 300 <= status_code < 400:
+            return {
+                "allowed": False,
+                "reachable": True,
+                "revoke": False,
+                "stop_all": False,
+                "reason": f"Controller redirects are not permitted (HTTP {status_code})",
             }
         if not isinstance(data, dict):
             return {
                 "allowed": False,
                 "reachable": True,
                 "revoke": False,
+                "stop_all": False,
                 "reason": "Local controller returned an invalid response",
             }
         revoke = bool(data.get("revoke", False))
+        stop_all = bool(data.get("stop_all", False))
         reason = str(data.get("reason") or data.get("detail") or "").strip()
         allowed_flag = data.get("allowed")
         if allowed_flag is None:
             allowed_flag = data.get("allow")
-        if status_code == 200 and allowed_flag is True and not revoke:
+        if status_code == 200 and allowed_flag is True and not revoke and not stop_all:
             return {
                 "allowed": True,
                 "reachable": True,
                 "revoke": False,
+                "stop_all": False,
                 "reason": reason or "allowed",
             }
         return {
             "allowed": False,
             "reachable": True,
             "revoke": revoke,
+            "stop_all": stop_all,
             "reason": reason or f"Controller denied start (HTTP {status_code})",
         }
 
     def notify_stop(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Notify the local controller about Stop All. Never raises."""
+        """Notify the local controller about Stop All or per-agent stop. Never raises."""
         try:
             status_code, data = self._post("/stop", payload)
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return {"notified": False, "reason": "Local controller did not respond"}
+        except (SwarmliteError, urllib.error.URLError, TimeoutError, OSError) as error:
+            return {"notified": False, "reason": str(error) or "Local controller did not respond"}
+        if 300 <= status_code < 400:
+            return {"notified": False, "status": status_code, "reason": f"Controller redirects are not permitted (HTTP {status_code})"}
         if 200 <= status_code < 300:
             return {"notified": True, "status": status_code, "response": data}
         return {"notified": False, "status": status_code, "reason": f"Controller returned HTTP {status_code}"}

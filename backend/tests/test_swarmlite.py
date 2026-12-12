@@ -85,8 +85,11 @@ class LocalControllerStub:
     def __init__(self) -> None:
         self.allow = True
         self.revoke = False
+        self.stop_all = False
+        self.redirect_to: str | None = None
         self.reason = "ok"
         self.delay_seconds = 0.0
+        self.on_authorize: Any = None
         self.authorize_requests: list[dict[str, Any]] = []
         self.stop_notifications: list[dict[str, Any]] = []
         self._server: ThreadingHTTPServer | None = None
@@ -105,11 +108,20 @@ class LocalControllerStub:
                 payload = json.loads(raw) if raw else {}
                 if controller.delay_seconds > 0:
                     time.sleep(controller.delay_seconds)
+                if controller.redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", controller.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if self.path == "/authorize":
                     controller.authorize_requests.append(payload)
+                    if callable(controller.on_authorize):
+                        controller.on_authorize(payload)
                     body = {
                         "allow": controller.allow,
                         "revoke": controller.revoke,
+                        "stop_all": controller.stop_all,
                         "reason": controller.reason,
                     }
                     encoded = json.dumps(body).encode("utf-8")
@@ -551,3 +563,398 @@ def test_s8_controller_hook_local_only_deny_timeout_stop_and_revoke(client: Test
 
     codes = {event["decision_code"] for event in activity_events(client)}
     assert {"controller-denied", "controller-stop-notified", "agent-revoked", "controller-unreachable"} <= codes
+
+
+# -- Codex review fix verification (Fixes 1-7) -------------------------------
+
+
+def test_fix1_controller_blocks_redirects_and_non_loopback_resolution(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket as std_socket
+
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True, "controller_timeout_ms": 500},
+            headers=OWNER,
+        )
+        room = make_room(client)
+
+        # Redirect on /authorize is rejected fail-closed without following.
+        controller.redirect_to = "https://example.com/off-loopback"
+        denied = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "Redir", "slug": "redir"},
+            headers=OWNER,
+        )
+        assert denied.status_code == 403
+        assert "redirect" in denied.json()["detail"].lower()
+
+        # Redirect on /stop fails safely without following.
+        stop_resp = client.post("/roundtable/stop-all", json={"reason": "redirect test"}, headers=OWNER)
+        assert stop_resp.status_code == 200
+        assert stop_resp.json()["controller_notified"] is False
+        client.post("/roundtable/resume-all", headers=OWNER)
+
+        # Non-loopback DNS resolution for localhost fails closed before socket connect.
+        controller.redirect_to = None
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": "http://localhost:19999", "controller_enabled": True},
+            headers=OWNER,
+        )
+        monkeypatch.setattr(
+            std_socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [(std_socket.AF_INET, std_socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
+        )
+        blocked_dns = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "NonLoop", "slug": "non-loop"},
+            headers=OWNER,
+        )
+        assert blocked_dns.status_code == 503
+    finally:
+        controller.stop()
+
+
+def test_fix2_backend_seat_operations_enforce_observe_and_off_tool_limits(client: TestClient) -> None:
+    room = make_room(client)
+    seat = make_seat(
+        client,
+        room["id"],
+        "direct",
+        "Direct",
+        tool_limit_mode="enforce",
+        allowed_tools=["roundtable_read"],
+    )
+    headers = seat_headers(seat)
+
+    # Enforce: GET /seat/messages (roundtable_read) allowed; POST /seat/messages (roundtable_post) blocked at backend.
+    assert client.get("/roundtable/seat/messages", headers=headers).status_code == 200
+    blocked_post = client.post("/roundtable/seat/messages", json={"content": "blocked direct post"}, headers=headers)
+    assert blocked_post.status_code == 403
+    assert client.get(f"/roundtable/rooms/{room['id']}/messages", headers=OWNER).json()["messages"] == []
+
+    # Enforce with empty allowed_tools blocks GET /seat/messages too.
+    client.patch(f"/roundtable/rooms/{room['id']}/seats/{seat['id']}", json={"allowed_tools": []}, headers=OWNER)
+    assert client.get("/roundtable/seat/messages", headers=headers).status_code == 403
+
+    # Observe: logs violation once and permits both GET and POST at backend.
+    client.patch(f"/roundtable/rooms/{room['id']}/seats/{seat['id']}", json={"tool_limit_mode": "observe"}, headers=OWNER)
+    before = len(activity_events(client))
+    assert client.post("/roundtable/seat/messages", json={"content": "observed direct post"}, headers=headers).status_code == 201
+    after_obs = activity_events(client)
+    assert len(after_obs) == before + 1
+    assert after_obs[-1]["decision_code"] == "tool-observed"
+
+    # Off: skips limit completely without adding audit events.
+    client.patch(f"/roundtable/rooms/{room['id']}/seats/{seat['id']}", json={"tool_limit_mode": "off"}, headers=OWNER)
+    before_off = len(activity_events(client))
+    assert client.post("/roundtable/seat/messages", json={"content": "off mode direct post"}, headers=headers).status_code == 201
+    assert len(activity_events(client)) == before_off
+
+
+def test_fix3_runner_stays_dormant_on_stop_all_and_resumes_without_restart(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def transport(method: str, url: str, body: dict | None, headers: dict[str, str]):
+        path = url[len(BASE):].replace("wait=25", "wait=0")
+        response = client.request(method, path, json=body, headers=headers)
+        return response.status_code, (response.json() if response.content else None)
+
+    monkeypatch.setattr(rt, "urllib_transport", transport)
+    room = make_room(client)
+    seat = make_seat(client, room["id"], "claude", "Claude")
+    rt._write_private_json(rt.config_path("claude"), {"url": BASE, "key": seat["key"]})
+
+    class StubAdapter:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def run(self, prompt: str, checkpoint) -> str:
+            self.calls.append(prompt)
+            checkpoint()
+            return f"reply #{len(self.calls)}"
+
+    stop_event = threading.Event()
+    adapter = StubAdapter()
+    session = rt.Session("claude", transport=transport)
+    store = rt.RunnerStore("claude", hourly_cap=12)
+    runner = rt.Runner(session.client, adapter, store, "Claude", sleep=lambda _: time.sleep(0.05), stop_event=stop_event)
+
+    def wait_for(predicate, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        raise AssertionError("Timed out waiting for runner state")
+
+    with store:
+        thread = threading.Thread(target=runner.run, kwargs={"once": False}, daemon=True)
+        thread.start()
+        try:
+            # 1. Normal reply before Stop All.
+            client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@claude before stop"}, headers=OWNER)
+            wait_for(lambda: len(adapter.calls) == 1)
+
+            # 2. Stop All: runner must stay alive in dormant mode (no crash/exit).
+            assert client.post("/roundtable/stop-all", json={"reason": "runner dormancy drill"}, headers=OWNER).status_code == 200
+            log_path = rt._home() / "roundtable-claude-runner.log"
+            wait_for(lambda: log_path.exists() and "stopped_all_waiting" in log_path.read_text(encoding="utf-8"))
+            assert thread.is_alive(), "Runner exited during Stop All instead of staying dormant"
+
+            # 3. Resume All: the same runner automatically handles the next mention without restart.
+            assert client.post("/roundtable/resume-all", headers=OWNER).status_code == 200
+            client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@claude after resume"}, headers=OWNER)
+            wait_for(lambda: len(adapter.calls) == 2)
+            wait_for(
+                lambda: any(
+                    m["content"] == "reply #2"
+                    for m in client.get(f"/roundtable/rooms/{room['id']}/messages", headers=OWNER).json()["messages"]
+                )
+            )
+            assert "resumed_from_stop_all" in log_path.read_text(encoding="utf-8")
+        finally:
+            stop_event.set()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+def test_fix4_shared_audit_chain_stays_monotonic_across_mixed_writers(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.command_center import CommandCenterSafetyEngine, command_center_safety_engine
+
+    shared_file = tmp_path / "shared-audit.jsonl"
+    monkeypatch.setenv("COMMAND_CENTER_AUDIT_FILE", str(shared_file))
+    prev_file = command_center_safety_engine._audit_file
+    command_center_safety_engine._audit_file = shared_file
+    command_center_safety_engine.reset_for_tests()
+    try:
+        # 1. Command Center event -> seq 1
+        r1 = client.post(
+            "/operator/command-center/actions",
+            json={
+                "action_id": "cc-1",
+                "action_name": "cc-check-1",
+                "action_class": "read",
+                "feature": "chat_execution",
+            },
+        )
+        assert r1.status_code == 200
+
+        # 2. Swarmlite spawn event -> seq 2
+        room = make_room(client)
+        make_seat(client, room["id"], "chain-bot", "Chain Bot")
+
+        # 3. Command Center event -> seq 3
+        r2 = client.post(
+            "/operator/command-center/actions",
+            json={
+                "action_id": "cc-2",
+                "action_name": "cc-check-2",
+                "action_class": "read",
+                "feature": "chat_execution",
+            },
+        )
+        assert r2.status_code == 200
+
+        # 4. Swarmlite Stop All -> seq 4
+        client.post("/roundtable/stop-all", json={"reason": "chain test"}, headers=OWNER)
+
+        # 5. Fresh CommandCenterSafetyEngine writer pointing at the same file -> seq 5
+        second_writer = CommandCenterSafetyEngine(audit_file=str(shared_file))
+        second_writer.record_event(
+            action_id="cc-3",
+            action_name="swarmlite.external_check",
+            action_class="swarmlite",
+            feature="roundtable",
+            decision_code="chain-verified",
+            message="second writer stays linked",
+        )
+
+        records = [json.loads(line) for line in shared_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert [rec["sequence"] for rec in records] == [1, 2, 3, 4, 5]
+        hashes = [rec["chain_hash"] for rec in records]
+        assert len(set(hashes)) == 5 and all(len(h) == 64 for h in hashes)
+    finally:
+        command_center_safety_engine.reset_for_tests()
+        command_center_safety_engine._audit_file = prev_file
+
+
+def test_fix5_claim_rechecks_expiry_and_controller_config_after_pending_authorize(
+    client: TestClient, data_dir: Path
+) -> None:
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True, "controller_timeout_ms": 2000},
+            headers=OWNER,
+        )
+        room = make_room(client)
+        seat = make_seat(client, room["id"], "expiring-mid-auth", "Expiring Mid Auth", ttl_seconds=3600)
+        client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@expiring-mid-auth run"}, headers=OWNER)
+
+        # Expire the seat while /authorize is in flight!
+        def expire_during_authorize(payload: dict[str, Any]) -> None:
+            if payload.get("event") == "job_start":
+                with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+                    db.execute("UPDATE roundtable_seats SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?", (seat["id"],))
+
+        controller.on_authorize = expire_during_authorize
+        claim_resp = client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat))
+        assert claim_resp.status_code == 403
+        assert "expired" in claim_resp.json()["detail"].lower()
+
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            status_val = db.execute("SELECT status FROM roundtable_jobs WHERE seat_id = ?", (seat["id"],)).fetchone()[0]
+        assert status_val == "expired"
+
+        # Controller config changes while /authorize is in flight -> job is NOT claimed.
+        controller.on_authorize = None
+        seat2 = make_seat(client, room["id"], "cfg-change", "Cfg Change")
+        client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@cfg-change run"}, headers=OWNER)
+
+        def swap_controller_url(payload: dict[str, Any]) -> None:
+            if payload.get("event") == "job_start":
+                with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+                    db.execute("UPDATE swarmlite_state SET controller_url = 'http://127.0.0.1:1' WHERE id = 1")
+
+        controller.on_authorize = swap_controller_url
+        claim_resp2 = client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat2))
+        assert claim_resp2.status_code == 204
+    finally:
+        controller.stop()
+
+
+def test_fix6_cap_enforced_atomically_when_renewing_expired_seat(client: TestClient, data_dir: Path) -> None:
+    client.patch("/roundtable/swarmlite/settings", json={"max_agents": 1}, headers=OWNER)
+    room = make_room(client)
+    seat_a = make_seat(client, room["id"], "seat-a", "Seat A", ttl_seconds=3600)
+
+    # Expire seat_a so capacity becomes 0/1.
+    with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+        db.execute("UPDATE roundtable_seats SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?", (seat_a["id"],))
+
+    # Create seat_b -> takes the 1/1 active slot.
+    seat_b = make_seat(client, room["id"], "seat-b", "Seat B")
+    assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["active_agents"] == 1
+
+    # Attempting to renew seat_a (either via ttl_seconds or clearing expires_at) must be refused (409).
+    renew_ttl = client.patch(
+        f"/roundtable/rooms/{room['id']}/seats/{seat_a['id']}",
+        json={"ttl_seconds": 3600},
+        headers=OWNER,
+    )
+    assert renew_ttl.status_code == 409
+    assert "Agent cap reached (1/1)" in renew_ttl.json()["detail"]
+
+    renew_clear = client.patch(
+        f"/roundtable/rooms/{room['id']}/seats/{seat_a['id']}",
+        json={"expires_at": None},
+        headers=OWNER,
+    )
+    assert renew_clear.status_code == 409
+    assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["active_agents"] == 1
+
+    # Removing seat_b frees the slot so renewing seat_a succeeds cleanly.
+    assert client.delete(f"/roundtable/rooms/{room['id']}/seats/{seat_b['id']}", headers=OWNER).status_code == 204
+    renewed = client.patch(
+        f"/roundtable/rooms/{room['id']}/seats/{seat_a['id']}",
+        json={"ttl_seconds": 3600},
+        headers=OWNER,
+    )
+    assert renewed.status_code == 200
+    assert renewed.json()["expired"] is False
+    assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["active_agents"] == 1
+
+
+def test_fix7_controller_contract_requester_role_per_agent_stop_and_controller_stop_all(
+    client: TestClient, data_dir: Path
+) -> None:
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True, "controller_timeout_ms": 1000},
+            headers=OWNER,
+        )
+        room = make_room(client)
+
+        # 1. Start decisions include requester and role on both seat_start and job_start.
+        seat = make_seat(
+            client,
+            room["id"],
+            "reviewer",
+            "Reviewer",
+            role="security-reviewer",
+            requester="operator-lead",
+        )
+        assert controller.authorize_requests[-1]["event"] == "seat_start"
+        assert controller.authorize_requests[-1]["role"] == "security-reviewer"
+        assert controller.authorize_requests[-1]["requester"] == "operator-lead"
+
+        client.post(
+            f"/roundtable/rooms/{room['id']}/messages",
+            json={"content": "@reviewer inspect diff", "sender_name": "Alice"},
+            headers=OWNER,
+        )
+        assert client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat)).status_code == 200
+        assert controller.authorize_requests[-1]["event"] == "job_start"
+        assert controller.authorize_requests[-1]["role"] == "security-reviewer"
+        assert controller.authorize_requests[-1]["requester"] == "Alice"
+
+        # 2. Per-agent stop notifications for switched_off, removed, and expired.
+        client.patch(f"/roundtable/rooms/{room['id']}/seats/{seat['id']}", json={"enabled": False}, headers=OWNER)
+        assert controller.stop_notifications[-1]["event"] == "agent_stop"
+        assert controller.stop_notifications[-1]["scope"] == "agent"
+        assert controller.stop_notifications[-1]["reason"] == "switched_off"
+        assert controller.stop_notifications[-1]["role"] == "security-reviewer"
+
+        client.delete(f"/roundtable/rooms/{room['id']}/seats/{seat['id']}", headers=OWNER)
+        assert controller.stop_notifications[-1]["event"] == "agent_stop"
+        assert controller.stop_notifications[-1]["reason"] == "removed"
+
+        exp_seat = make_seat(client, room["id"], "ephemeral", "Ephemeral", ttl_seconds=3600)
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            db.execute("UPDATE roundtable_seats SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?", (exp_seat["id"],))
+        client.get("/roundtable/swarmlite/status", headers=OWNER)
+        assert controller.stop_notifications[-1]["event"] == "agent_stop"
+        assert controller.stop_notifications[-1]["reason"] == "expired"
+
+        # 3. Controller-initiated Stop All (direct endpoint) stops rooms without echo-looping back to controller.
+        stops_before = len(controller.stop_notifications)
+        ctrl_stop = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "controller halt", "requester": "local-controller"},
+            headers=OWNER,
+        )
+        assert ctrl_stop.status_code == 200
+        assert ctrl_stop.json()["stopped_all"] is True
+        assert ctrl_stop.json()["source"] == "controller"
+        assert len(controller.stop_notifications) == stops_before
+        assert client.get(f"/roundtable/rooms/{room['id']}", headers=OWNER).json()["paused"] is True
+
+        client.post("/roundtable/resume-all", headers=OWNER)
+
+        # 4. Inline controller Stop All during /authorize also activates Stop All.
+        controller.allow = False
+        controller.stop_all = True
+        controller.reason = "inline controller stop"
+        resp = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "Blocked", "slug": "blocked"},
+            headers=OWNER,
+        )
+        assert resp.status_code == 423
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is True
+    finally:
+        controller.stop()

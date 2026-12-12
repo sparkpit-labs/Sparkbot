@@ -102,6 +102,8 @@ class RoomCreate(BaseModel):
 class SeatCreate(BaseModel):
     display_name: str = Field(min_length=1, max_length=60)
     slug: str = Field(min_length=2, max_length=31)
+    role: str = Field(default="agent", min_length=1, max_length=60)
+    requester: str = Field(default="owner", min_length=1, max_length=60)
     expires_at: str | None = Field(default=None, max_length=64)
     ttl_seconds: int | None = Field(default=None, ge=1, le=31_536_000)
     tool_limit_mode: str = Field(default="off", max_length=16)
@@ -126,6 +128,8 @@ class SwarmliteSettingsUpdate(BaseModel):
 
 class StopAllBody(BaseModel):
     reason: str | None = Field(default=None, max_length=200)
+    source: str = Field(default="owner", max_length=32)
+    requester: str | None = Field(default=None, max_length=60)
 
 
 class RevokeSeatBody(BaseModel):
@@ -199,7 +203,17 @@ def update_swarmlite_settings(payload: SwarmliteSettingsUpdate) -> dict[str, Any
 @owner.post("/stop-all")
 def stop_all_agents(payload: StopAllBody | None = None) -> dict[str, Any]:
     reason = payload.reason if payload is not None else None
-    return store().stop_all(reason=reason)
+    source = payload.source if payload is not None else "owner"
+    requester = payload.requester if payload is not None else None
+    return store().stop_all(reason=reason, source=source, requester=requester)
+
+
+@owner.post("/swarmlite/stop-all")
+def controller_stop_all_agents(payload: StopAllBody | None = None) -> dict[str, Any]:
+    reason = payload.reason if payload is not None else None
+    source = payload.source if (payload is not None and payload.source != "owner") else "controller"
+    requester = payload.requester if payload is not None else source
+    return store().stop_all(reason=reason, source=source, requester=requester)
 
 
 @owner.post("/resume-all")
@@ -296,6 +310,8 @@ def create_seat(room_id: str, payload: SeatCreate) -> dict:
             room_id,
             payload.display_name,
             payload.slug,
+            role=payload.role,
+            requester=payload.requester,
             expires_at=payload.expires_at,
             ttl_seconds=payload.ttl_seconds,
             tool_limit_mode=payload.tool_limit_mode,
@@ -356,12 +372,13 @@ def seat_me(seat: dict = Depends(require_seat)) -> dict:
             "slug": seat["slug"],
             "display_name": seat["display_name"],
             "kind": "agent",
+            "role": seat.get("role", "agent"),
             "enabled": seat.get("enabled", True),
             "expires_at": seat.get("expires_at"),
             "tool_limit_mode": seat.get("tool_limit_mode", "off"),
             "allowed_tools": seat.get("allowed_tools", []),
         },
-        "rooms": [{"id": seat["room_id"], "name": seat["room_name"], "role": "agent"}],
+        "rooms": [{"id": seat["room_id"], "name": seat["room_name"], "role": seat.get("role", "agent")}],
     }
 
 
@@ -379,14 +396,21 @@ def seat_messages(
     limit: int = Query(default=50, ge=1, le=200),
     seat: dict = Depends(require_seat),
 ) -> dict:
-    return {"messages": store().list_messages(seat["room_id"], after, limit)}
+    rt = store()
+    try:
+        rt.check_seat_tool(seat, "roundtable_read")
+        return {"messages": rt.list_messages(seat["room_id"], after, limit)}
+    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
+        raise _fail(error) from error
 
 
 @seat_router.post("/messages", status_code=status.HTTP_201_CREATED)
 def seat_post(payload: SeatMessage, seat: dict = Depends(require_seat)) -> dict:
+    rt = store()
     try:
-        return store().post_seat_message(seat, payload.content, payload.reply_to_id)
-    except (RoundtableError, RoundtableNotFound) as error:
+        rt.check_seat_tool(seat, "roundtable_post")
+        return rt.post_seat_message(seat, payload.content, payload.reply_to_id)
+    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 

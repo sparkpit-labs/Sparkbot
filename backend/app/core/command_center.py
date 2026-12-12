@@ -1,6 +1,8 @@
 ﻿from __future__ import annotations
 
 import json
+import os
+import threading
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
@@ -10,7 +12,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-import os
+_AUDIT_FILE_LOCK = threading.RLock()
 
 
 ActionClass = str
@@ -122,26 +124,27 @@ class CommandCenterSafetyEngine:
         self._load_existing_audit()
 
     def reset_for_tests(self) -> None:
-        self.safe_mode = True
-        self.global_kill_switch = False
-        self.rollback_mode = False
-        self.static_shell_fallback = False
-        self.policy_health = "healthy"
-        self.rate_limit_per_tenant_per_min = 60
-        self.anomaly_cap_per_tenant_per_min = 18
-        self.queue_backlog_limit = 32
-        self.feature_flags = SAFE_DEFAULT_FEATURE_FLAGS.copy()
-        self.connector_allow = {"slack", "github", "discord"}
-        self.connector_deny = set()
-        self._sequence = 0
-        self._queue.clear()
-        self._tenant_queue.clear()
-        self._tenant_anomaly_queue.clear()
-        self._last_hash = "0" * 64
-        self.audit_alerts = []
-        self._audit = []
-        if self._audit_file is not None and self._audit_file.exists():
-            self._audit_file.unlink()
+        with _AUDIT_FILE_LOCK:
+            self.safe_mode = True
+            self.global_kill_switch = False
+            self.rollback_mode = False
+            self.static_shell_fallback = False
+            self.policy_health = "healthy"
+            self.rate_limit_per_tenant_per_min = 60
+            self.anomaly_cap_per_tenant_per_min = 18
+            self.queue_backlog_limit = 32
+            self.feature_flags = SAFE_DEFAULT_FEATURE_FLAGS.copy()
+            self.connector_allow = {"slack", "github", "discord"}
+            self.connector_deny = set()
+            self._sequence = 0
+            self._queue.clear()
+            self._tenant_queue.clear()
+            self._tenant_anomaly_queue.clear()
+            self._last_hash = "0" * 64
+            self.audit_alerts = []
+            self._audit = []
+            if self._audit_file is not None and self._audit_file.exists():
+                self._audit_file.unlink()
 
     @property
     def policy_token(self) -> str:
@@ -339,53 +342,87 @@ class CommandCenterSafetyEngine:
                 self.audit_alerts = self.audit_alerts[-200:]
         return decision
 
+    def _sync_head_from_file(self) -> None:
+        if self._audit_file is None:
+            return
+        if not self._audit_file.exists():
+            if not self._audit:
+                self._sequence = 0
+                self._last_hash = "0" * 64
+            return
+        try:
+            raw_lines = self._audit_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+        for line in reversed(raw_lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            try:
+                seq = int(record["sequence"])
+                chain_hash = str(record["chain_hash"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if seq != self._sequence or chain_hash != self._last_hash:
+                self._sequence = seq
+                self._last_hash = chain_hash
+            return
+
     def _append_audit(self, *, tenant_id: str, user_id: str, action: CommandCenterAction, decision: PolicyDecision) -> CommandCenterAuditEvent:
-        sequence = self._new_sequence()
-        event = CommandCenterAuditEvent(
-            decision_id=decision.decision_id,
-            sequence=sequence,
-            timestamp=self._timestamp(),
-            tenant_id=tenant_id,
-            user_id=user_id,
-            action_id=action.action_id,
-            action_name=action.action_name,
-            action_class=action.action_class,
-            feature=action.feature,
-            decision_code=decision.code,
-            message=decision.message,
-            requires_confirmation=decision.requires_confirmation,
-            break_glass=action.break_glass,
-            policy_health=self.policy_health,
-            queue_depth=len(self._queue),
-            chain_hash="",
-        )
-        redacted_payload = asdict(event)
-        redacted_payload.pop("chain_hash")
-        redacted_payload["event_id"] = redacted_payload.pop("decision_id")
-        redacted_payload["payload"] = self._audit_redaction_rules(action.payload)
-        event.chain_hash = self._hash_chain_append(redacted_payload)
-        self._audit.append(event)
-        if len(self._audit) > self.audit_retention:
-            self._audit = self._audit[-self.audit_retention :]
-        self._append_audit_file(redacted_payload | {
-            "sequence": event.sequence,
-            "decision_id": event.decision_id,
-            "tenant_id": event.tenant_id,
-            "user_id": event.user_id,
-            "timestamp": event.timestamp,
-            "action_id": event.action_id,
-            "action_name": event.action_name,
-            "action_class": event.action_class,
-            "feature": event.feature,
-            "decision_code": event.decision_code,
-            "message": event.message,
-            "requires_confirmation": event.requires_confirmation,
-            "break_glass": event.break_glass,
-            "policy_health": event.policy_health,
-            "queue_depth": event.queue_depth,
-            "chain_hash": event.chain_hash,
-        })
-        return event
+        with _AUDIT_FILE_LOCK:
+            self._sync_head_from_file()
+            sequence = self._new_sequence()
+            event = CommandCenterAuditEvent(
+                decision_id=decision.decision_id,
+                sequence=sequence,
+                timestamp=self._timestamp(),
+                tenant_id=tenant_id,
+                user_id=user_id,
+                action_id=action.action_id,
+                action_name=action.action_name,
+                action_class=action.action_class,
+                feature=action.feature,
+                decision_code=decision.code,
+                message=decision.message,
+                requires_confirmation=decision.requires_confirmation,
+                break_glass=action.break_glass,
+                policy_health=self.policy_health,
+                queue_depth=len(self._queue),
+                chain_hash="",
+            )
+            redacted_payload = asdict(event)
+            redacted_payload.pop("chain_hash")
+            redacted_payload["event_id"] = redacted_payload.pop("decision_id")
+            redacted_payload["payload"] = self._audit_redaction_rules(action.payload)
+            event.chain_hash = self._hash_chain_append(redacted_payload)
+            self._audit.append(event)
+            if len(self._audit) > self.audit_retention:
+                self._audit = self._audit[-self.audit_retention :]
+            self._append_audit_file(redacted_payload | {
+                "sequence": event.sequence,
+                "decision_id": event.decision_id,
+                "tenant_id": event.tenant_id,
+                "user_id": event.user_id,
+                "timestamp": event.timestamp,
+                "action_id": event.action_id,
+                "action_name": event.action_name,
+                "action_class": event.action_class,
+                "feature": event.feature,
+                "decision_code": event.decision_code,
+                "message": event.message,
+                "requires_confirmation": event.requires_confirmation,
+                "break_glass": event.break_glass,
+                "policy_health": event.policy_health,
+                "queue_depth": event.queue_depth,
+                "chain_hash": event.chain_hash,
+            })
+            return event
 
     def record_event(
         self,
