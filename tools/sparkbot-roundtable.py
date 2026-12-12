@@ -425,9 +425,10 @@ def transient(error: Exception) -> bool:
 
 
 class Runner:
-    def __init__(self, client, adapter, store, name: str, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, client, adapter, store, name: str, clock=time.monotonic, sleep=time.sleep, stop_event=None):
         self.client, self.adapter, self.store = client, adapter, store
         self.name, self.clock, self.sleep = name, clock, sleep
+        self.stop_event = stop_event
 
     def fail(self, job: dict, reason: str, retry: bool = False) -> None:
         try:
@@ -493,9 +494,13 @@ class Runner:
             self.store.audit("completion_uncertain", job["id"])
             raise
         except (RoundtableError, OSError, KeyError, TypeError, ValueError) as error:
+            if isinstance(error, RoundtableError) and error.status == 423:
+                self.store.audit("stopped_all", job["id"])
+                _out("Stop All is active; pausing runner until Resume All.", err=True)
+                return
             if isinstance(error, RoundtableError) and error.status in (401, 403, 404):
                 self.store.audit("access_refused", job["id"])
-                raise RoundtableError("Seat key refused (removed or rotated?); runner stopped", error.status) from error
+                raise RoundtableError(f"Seat access refused ({error}); runner stopped", error.status) from error
             if isinstance(error, RoundtableError) and error.status == 409:
                 self.store.audit("claim_lost_or_cancelled", job["id"])
                 return
@@ -507,13 +512,28 @@ class Runner:
 
     def run(self, once: bool = False) -> None:
         failures = 0
+        stopped_all = False
         self.store.audit("runner_started")
         try:
-            while True:
+            while self.stop_event is None or not self.stop_event.is_set():
                 try:
                     job = self.client.next_job()
                     failures = 0
+                    if stopped_all:
+                        stopped_all = False
+                        self.store.audit("resumed_from_stop_all")
+                        _out("Stop All cleared; runner resumed.")
                 except (RoundtableError, OSError) as error:
+                    if isinstance(error, RoundtableError) and error.status == 423:
+                        failures = 0
+                        if not stopped_all:
+                            stopped_all = True
+                            self.store.audit("stopped_all_waiting")
+                            _out("Stop All is active; waiting for Resume All.", err=True)
+                        if once:
+                            return
+                        self.sleep(1)
+                        continue
                     failures += 1
                     if not transient(error) or failures >= 5:
                         raise RoundtableError(f"Stopped: {error}") from error
@@ -604,8 +624,10 @@ def urllib_transport(method: str, url: str, body: dict | None, headers: dict) ->
         req.add_header(k, v)
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if host in {"127.0.0.1", "localhost", "::1"} else urllib.request.build_opener()
     try:
-        with urllib.request.urlopen(req, timeout=40) as resp:
+        with opener.open(req, timeout=40) as resp:
             raw = resp.read().decode("utf-8")
             status = resp.status
     except urllib.error.HTTPError as error:
@@ -665,6 +687,12 @@ class Client:
         if action not in ("heartbeat", "complete", "fail"):
             raise RoundtableError("Unknown job action")
         return self._call("POST", f"/jobs/{UUID(job['id']).hex}/{action}", {"claim_token": job["claim_token"], **fields})
+
+    def check_tool(self, tool_name: str, arguments_summary: str | None = None) -> dict:
+        body: dict[str, Any] = {"tool_name": tool_name}
+        if arguments_summary:
+            body["arguments_summary"] = arguments_summary[:200]
+        return self._call("POST", "/tools/check", body)
 
 
 class Session:
@@ -771,8 +799,11 @@ class McpServer:
         return (self.session.client.seat or {}).get("id")
 
     def call_tool(self, name: str, args: dict) -> str:
+        if name not in {"roundtable_whoami", "roundtable_read", "roundtable_post", "roundtable_wait"}:
+            raise KeyError(name)
         s = self.session
         if name == "roundtable_whoami":
+            s.client.check_tool(name)
             me = s.client.me()
             seat, room = me["seat"], me["rooms"][0]
             return f"You are {seat['display_name']} (@{seat['slug']}) in room {room['name']} (id={room['id']})."
@@ -786,6 +817,7 @@ class McpServer:
             m = s.client.post(content, args.get("reply_to_id"))
             return f"Posted as {m['sender_name']} (id={m['id']})."
         if name == "roundtable_wait":
+            s.client.check_tool(name)
             timeout = max(1, min(int(args.get("timeout_seconds") or 45), MCP_WAIT_MAX_SECONDS))
             msgs = s.wait(timeout=timeout, interval=self.wait_interval)
             return format_messages(msgs, self._my_id()) if msgs else f"(no new messages after {timeout}s)"
