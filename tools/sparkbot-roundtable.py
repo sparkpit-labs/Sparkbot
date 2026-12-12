@@ -493,9 +493,12 @@ class Runner:
             self.store.audit("completion_uncertain", job["id"])
             raise
         except (RoundtableError, OSError, KeyError, TypeError, ValueError) as error:
+            if isinstance(error, RoundtableError) and error.status == 423:
+                self.store.audit("stopped_all", job["id"])
+                raise RoundtableError("Stop All is active; runner stopped", error.status) from error
             if isinstance(error, RoundtableError) and error.status in (401, 403, 404):
                 self.store.audit("access_refused", job["id"])
-                raise RoundtableError("Seat key refused (removed or rotated?); runner stopped", error.status) from error
+                raise RoundtableError(f"Seat access refused ({error}); runner stopped", error.status) from error
             if isinstance(error, RoundtableError) and error.status == 409:
                 self.store.audit("claim_lost_or_cancelled", job["id"])
                 return
@@ -604,8 +607,10 @@ def urllib_transport(method: str, url: str, body: dict | None, headers: dict) ->
         req.add_header(k, v)
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if host in {"127.0.0.1", "localhost", "::1"} else urllib.request.build_opener()
     try:
-        with urllib.request.urlopen(req, timeout=40) as resp:
+        with opener.open(req, timeout=40) as resp:
             raw = resp.read().decode("utf-8")
             status = resp.status
     except urllib.error.HTTPError as error:
@@ -665,6 +670,12 @@ class Client:
         if action not in ("heartbeat", "complete", "fail"):
             raise RoundtableError("Unknown job action")
         return self._call("POST", f"/jobs/{UUID(job['id']).hex}/{action}", {"claim_token": job["claim_token"], **fields})
+
+    def check_tool(self, tool_name: str, arguments_summary: str | None = None) -> dict:
+        body: dict[str, Any] = {"tool_name": tool_name}
+        if arguments_summary:
+            body["arguments_summary"] = arguments_summary[:200]
+        return self._call("POST", "/tools/check", body)
 
 
 class Session:
@@ -771,7 +782,10 @@ class McpServer:
         return (self.session.client.seat or {}).get("id")
 
     def call_tool(self, name: str, args: dict) -> str:
+        if name not in {"roundtable_whoami", "roundtable_read", "roundtable_post", "roundtable_wait"}:
+            raise KeyError(name)
         s = self.session
+        s.client.check_tool(name)
         if name == "roundtable_whoami":
             me = s.client.me()
             seat, room = me["seat"], me["rooms"][0]

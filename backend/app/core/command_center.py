@@ -387,6 +387,40 @@ class CommandCenterSafetyEngine:
         })
         return event
 
+    def record_event(
+        self,
+        *,
+        action_id: str,
+        action_name: str,
+        action_class: str,
+        feature: str,
+        decision_code: str,
+        message: str,
+        allowed: bool = True,
+        tenant_id: str = "local",
+        user_id: str = "owner",
+        payload: dict[str, Any] | None = None,
+    ) -> CommandCenterAuditEvent:
+        """Append a non-rate-limited governance/activity event to the hash-chained audit log."""
+        action = CommandCenterAction(
+            action_id=action_id,
+            action_name=action_name,
+            action_class=action_class,
+            feature=feature,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            payload=payload or {},
+        )
+        decision = PolicyDecision(
+            code=decision_code,
+            allowed=allowed,
+            requires_confirmation=False,
+            message=message,
+            http_status=200 if allowed else 403,
+            decision_id=sha256(f"{monotonic()}-{action_id}-{decision_code}".encode("utf-8")).hexdigest(),
+        )
+        return self._append_audit(tenant_id=tenant_id, user_id=user_id, action=action, decision=decision)
+
     def evaluate_action(self, action: CommandCenterAction) -> PolicyDecision:
         if self.global_kill_switch and action.action_class not in OPEN_ACTIONS:
             return self._record_and_return_decision(

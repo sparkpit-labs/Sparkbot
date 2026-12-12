@@ -100,6 +100,10 @@ Seat routes (header `Authorization: Bearer rts_...`):
 
 Job states: `pending`, `claimed`, `done`, `failed`, `cancelled` (pause), `expired` (lease ran out twice), `skipped` (hourly cap). A claim lasts 10 minutes and the runner renews it every minute. A stale claim, or a job that was cancelled or finished, gets `409` with `{"detail": "...", "status": "<job status>"}`, and the runner stops that agent run.
 
+## Optional agent controls (swarmlite)
+
+Optional agent caps, per-seat expiry, per-agent off switches, global Stop All / Resume, per-agent tool limits (`enforce`, `observe`, `off`), activity logging, and a local-only controller hook are documented in [docs/SWARMLITE.md](SWARMLITE.md). All controls default to off or unlimited so existing behavior stays unchanged when unconfigured.
+
 ## Not included yet
 
 - People joining from other devices. Rooms are local to this computer.

@@ -8,16 +8,25 @@ import {
   deleteSeat,
   formatTime,
   getRoom,
+  getSwarmliteStatus,
+  listActivity,
   listMessages,
   listRooms,
   postMessage,
+  resumeAllAgents,
   setPaused,
+  stopAllAgents,
   suggestSlug,
+  updateSeat,
+  updateSwarmliteSettings,
+  type ActivityEvent,
   type AgentKind,
   type NewRoundtableSeat,
   type RoundtableMessage,
   type RoundtableRoom,
-  type RoundtableSeat
+  type RoundtableSeat,
+  type SwarmliteStatus,
+  type ToolLimitMode
 } from "../roundtable/roundtableApi";
 
 const POLL_MS = 3000;
@@ -41,6 +50,17 @@ const presenceLabels: Record<RoundtableSeat["presence"], string> = {
   offline: "Not running"
 };
 
+function seatStatusLabel(seat: RoundtableSeat): string {
+  if (seat.revoked) return "Revoked";
+  if (seat.expired) return "Expired";
+  if (seat.enabled === false) return "Switched off";
+  return presenceLabels[seat.presence];
+}
+
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
 export default function RoundTableRoom() {
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [rooms, setRooms] = useState<RoundtableRoom[]>([]);
@@ -48,6 +68,10 @@ export default function RoundTableRoom() {
   const [room, setRoom] = useState<RoundtableRoom | null>(null);
   const [seats, setSeats] = useState<RoundtableSeat[]>([]);
   const [messages, setMessages] = useState<RoundtableMessage[]>([]);
+  const [swarmlite, setSwarmlite] = useState<SwarmliteStatus | null>(null);
+  const [activity, setActivity] = useState<ActivityEvent[]>([]);
+  const [capInput, setCapInput] = useState("");
+  const [ttlInput, setTtlInput] = useState("");
   const [draft, setDraft] = useState("");
   const [newRoomName, setNewRoomName] = useState("");
   const [agentName, setAgentName] = useState("");
@@ -58,16 +82,28 @@ export default function RoundTableRoom() {
   const lastSeq = useRef(0);
   const listRef = useRef<HTMLOListElement>(null);
 
+  const loadSwarmlite = useCallback(async () => {
+    try {
+      const [status, events] = await Promise.all([getSwarmliteStatus(), listActivity(25)]);
+      setSwarmlite(status);
+      setActivity(events);
+      setCapInput((prev) => (prev === "" && status.max_agents !== null ? String(status.max_agents) : prev));
+    } catch {
+      // Optional swarmlite endpoints may be absent in lightweight mocks.
+    }
+  }, []);
+
   const loadRooms = useCallback(async () => {
     try {
       const next = await listRooms();
       setRooms(next);
       setBackendOnline(true);
       setRoomId((current) => (current && next.some((r) => r.id === current) ? current : (next[0]?.id ?? null)));
+      void loadSwarmlite();
     } catch {
       setBackendOnline(false);
     }
-  }, []);
+  }, [loadSwarmlite]);
 
   useEffect(() => {
     void loadRooms();
@@ -85,10 +121,11 @@ export default function RoundTableRoom() {
         setMessages((current) => [...current, ...fresh.filter((m) => !current.some((c) => c.id === m.id))]);
       }
       setBackendOnline(true);
+      void loadSwarmlite();
     } catch {
       setBackendOnline(false);
     }
-  }, [roomId]);
+  }, [roomId, loadSwarmlite]);
 
   useEffect(() => {
     lastSeq.current = 0;
@@ -145,13 +182,17 @@ export default function RoundTableRoom() {
     const taken = new Set(seats.map((s) => s.slug));
     let slug = base;
     for (let n = 2; taken.has(slug); n += 1) slug = `${base.slice(0, 28)}-${n}`;
+    const parsedTtl = ttlInput.trim() ? Number(ttlInput.trim()) : undefined;
+    const options = parsedTtl && Number.isFinite(parsedTtl) && parsedTtl > 0 ? { ttl_seconds: Math.floor(parsedTtl) } : undefined;
     try {
-      const seat = await createSeat(roomId, name, slug);
+      const seat = await createSeat(roomId, name, slug, options);
       setInvite({ seat, agent: agentKind });
       setAgentName("");
+      setTtlInput("");
+      setNotice("");
       await refresh();
-    } catch {
-      setNotice("Could not add the agent.");
+    } catch (error) {
+      setNotice(errorMessage(error, "Could not add the agent."));
     }
   };
 
@@ -166,13 +207,77 @@ export default function RoundTableRoom() {
     }
   };
 
+  const toggleSeatEnabled = async (seat: RoundtableSeat) => {
+    if (!roomId) return;
+    try {
+      const nextEnabled = seat.enabled === false;
+      await updateSeat(roomId, seat.id, { enabled: nextEnabled });
+      setNotice("");
+      await refresh();
+    } catch (error) {
+      setNotice(errorMessage(error, "Could not update agent state."));
+    }
+  };
+
+  const changeSeatToolMode = async (seat: RoundtableSeat, mode: ToolLimitMode) => {
+    if (!roomId) return;
+    try {
+      await updateSeat(roomId, seat.id, { tool_limit_mode: mode });
+      setNotice("");
+      await refresh();
+    } catch (error) {
+      setNotice(errorMessage(error, "Could not update tool limit mode."));
+    }
+  };
+
   const togglePause = async () => {
     if (!roomId || !room) return;
     try {
       setRoom(await setPaused(roomId, !room.paused));
+      setNotice("");
       await refresh();
-    } catch {
-      setNotice("Could not change the pause state.");
+    } catch (error) {
+      setNotice(errorMessage(error, "Could not change the pause state."));
+    }
+  };
+
+  const handleStopAll = async () => {
+    try {
+      const next = await stopAllAgents("Stopped from Round Table");
+      setSwarmlite(next);
+      setNotice("Stop All activated.");
+      await refresh();
+    } catch (error) {
+      setNotice(errorMessage(error, "Could not activate Stop All."));
+    }
+  };
+
+  const handleResumeAll = async () => {
+    try {
+      const next = await resumeAllAgents();
+      setSwarmlite(next);
+      setNotice("Normal operation resumed.");
+      await refresh();
+    } catch (error) {
+      setNotice(errorMessage(error, "Could not resume agents."));
+    }
+  };
+
+  const applyCap = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = capInput.trim();
+    const nextCap = trimmed === "" ? null : Number(trimmed);
+    if (nextCap !== null && (!Number.isInteger(nextCap) || nextCap < 1)) {
+      setNotice("Agent cap must be a positive whole number or blank for unlimited.");
+      return;
+    }
+    try {
+      const next = await updateSwarmliteSettings({ max_agents: nextCap });
+      setSwarmlite(next);
+      setNotice(nextCap === null ? "Agent cap cleared." : `Agent cap set to ${nextCap}.`);
+      await loadSwarmlite();
+    } catch (error) {
+      setNotice(errorMessage(error, "Could not update agent cap."));
     }
   };
 
@@ -194,6 +299,18 @@ export default function RoundTableRoom() {
           with its own CLI and sign-in, on this computer, with no tools.
         </p>
       </div>
+
+      {swarmlite?.stopped_all ? (
+        <div className="round-table-stop-banner" role="alert">
+          <p>
+            <strong>Stop All is active.</strong> All agents and active meetings are stopped
+            {swarmlite.stopped_reason ? ` (${swarmlite.stopped_reason})` : ""}. Resume to restore normal operation.
+          </p>
+          <button type="button" onClick={() => void handleResumeAll()}>
+            Resume All
+          </button>
+        </div>
+      ) : null}
 
       {backendOnline === false ? (
         <p className="round-table-note" role="status">
@@ -256,7 +373,18 @@ export default function RoundTableRoom() {
                 placeholder={agentLabels[agentKind].split(" ")[0]}
                 onChange={(e) => setAgentName(e.target.value)}
               />
-              <button type="submit">Add agent</button>
+              <label htmlFor="agent-ttl">Expiry seconds (optional)</label>
+              <input
+                id="agent-ttl"
+                type="number"
+                min={1}
+                value={ttlInput}
+                placeholder="No expiry"
+                onChange={(e) => setTtlInput(e.target.value)}
+              />
+              <button type="submit" disabled={Boolean(swarmlite?.stopped_all)}>
+                Add agent
+              </button>
             </form>
 
             {invite ? (
@@ -291,10 +419,45 @@ export default function RoundTableRoom() {
                 </button>
               </div>
             ) : null}
+
+            <div className="round-table-swarmlite" aria-label="Agent limits">
+              <h3>Agent controls</h3>
+              <form className="inline-form" onSubmit={applyCap}>
+                <label className="visually-hidden" htmlFor="swarmlite-cap">
+                  Max active agents
+                </label>
+                <input
+                  id="swarmlite-cap"
+                  type="number"
+                  min={1}
+                  value={capInput}
+                  placeholder="Unlimited cap"
+                  onChange={(e) => setCapInput(e.target.value)}
+                />
+                <button type="submit">Apply cap</button>
+              </form>
+              {swarmlite ? (
+                <p className="round-table-meta">
+                  Active: {swarmlite.active_agents}
+                  {swarmlite.max_agents !== null ? ` / ${swarmlite.max_agents}` : " (no cap)"}
+                </p>
+              ) : null}
+              <div className="round-table-stop-actions">
+                {swarmlite?.stopped_all ? (
+                  <button type="button" onClick={() => void handleResumeAll()}>
+                    Resume All
+                  </button>
+                ) : (
+                  <button type="button" className="danger-button" onClick={() => void handleStopAll()}>
+                    Stop All
+                  </button>
+                )}
+              </div>
+            </div>
           </aside>
 
           <div className="round-table-conversation">
-            {room.paused ? (
+            {room.paused && !swarmlite?.stopped_all ? (
               <p className="round-table-paused" role="status">
                 Paused. Agents get no new work until you resume.
               </p>
@@ -316,8 +479,20 @@ export default function RoundTableRoom() {
               <section aria-label="Agent activity" aria-live="polite">
                 <h3>Agent activity</h3>
                 {(room.jobs || []).filter((job) => job.status !== "done").map((job) => (
-                  <p key={job.id}><strong>{job.display_name}: {job.status === "claimed" ? "working" : job.status}</strong>{job.reason ? ` â€” ${job.reason}` : ""}</p>
+                  <p key={job.id}><strong>{job.display_name}: {job.status === "claimed" ? "working" : job.status}</strong>{job.reason ? ` — ${job.reason}` : ""}</p>
                 ))}
+              </section>
+            ) : null}
+            {activity.length > 0 ? (
+              <section className="round-table-activity-log" aria-label="Swarmlite activity log">
+                <h3>Activity log</h3>
+                <ul>
+                  {activity.slice(-10).reverse().map((event) => (
+                    <li key={`${event.sequence}-${event.timestamp}`}>
+                      <strong>{event.decision_code}</strong>: {event.message}
+                    </li>
+                  ))}
+                </ul>
               </section>
             ) : null}
             <div className="round-table-composer">
@@ -340,7 +515,7 @@ export default function RoundTableRoom() {
           <aside className="round-table-people" aria-label="People in this room">
             <div className="round-table-people-head">
               <h3>People</h3>
-              <button type="button" onClick={() => void togglePause()}>
+              <button type="button" onClick={() => void togglePause()} disabled={Boolean(swarmlite?.stopped_all)}>
                 {room.paused ? "Resume" : "Pause"}
               </button>
             </div>
@@ -355,18 +530,44 @@ export default function RoundTableRoom() {
                   <span>
                     {seat.display_name} <code>@{seat.slug}</code>
                     <small>
-                      {presenceLabels[seat.presence]}
+                      {seatStatusLabel(seat)}
                       {seat.working_note ? `: ${seat.working_note}` : ""}
+                      {seat.expires_at ? ` · expires ${formatTime(seat.expires_at)}` : ""}
                     </small>
+                    <label className="visually-hidden" htmlFor={`tool-mode-${seat.id}`}>
+                      Tool limit mode for {seat.display_name}
+                    </label>
+                    <select
+                      id={`tool-mode-${seat.id}`}
+                      aria-label={`Tool limit mode for ${seat.display_name}`}
+                      value={seat.tool_limit_mode ?? "off"}
+                      disabled={Boolean(seat.revoked)}
+                      onChange={(e) => void changeSeatToolMode(seat, e.target.value as ToolLimitMode)}
+                    >
+                      <option value="off">Tools: off</option>
+                      <option value="observe">Tools: observe</option>
+                      <option value="enforce">Tools: enforce</option>
+                    </select>
                   </span>
-                  <button
-                    type="button"
-                    className="link-button"
-                    aria-label={`Remove ${seat.display_name}`}
-                    onClick={() => void removeSeat(seat)}
-                  >
-                    Remove
-                  </button>
+                  <div className="round-table-person-actions">
+                    <button
+                      type="button"
+                      className="link-button"
+                      disabled={Boolean(seat.revoked)}
+                      aria-label={`${seat.enabled === false ? "Turn on" : "Turn off"} ${seat.display_name}`}
+                      onClick={() => void toggleSeatEnabled(seat)}
+                    >
+                      {seat.enabled === false ? "Turn on" : "Turn off"}
+                    </button>
+                    <button
+                      type="button"
+                      className="link-button"
+                      aria-label={`Remove ${seat.display_name}`}
+                      onClick={() => void removeSeat(seat)}
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>

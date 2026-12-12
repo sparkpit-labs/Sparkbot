@@ -129,3 +129,116 @@ it("shows failed job status and recovery instructions independently of messages"
   await screen.findByText("Claude: failed");
   expect(screen.getByText(/Agent CLI not found/)).toBeTruthy();
 });
+
+describe("RoundTableRoom swarmlite controls", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("activates Stop All banner, resumes operation, toggles agent off, updates tool mode, and displays activity log", async () => {
+    let stoppedAll = false;
+    let maxAgents: number | null = null;
+    const room = { id: "r1", name: "Planning", paused: false, seat_count: 1, created_at: "", updated_at: "" };
+    const seats = [
+      {
+        id: "s1",
+        room_id: "r1",
+        slug: "claude",
+        display_name: "Claude",
+        created_at: "",
+        last_seen_at: null,
+        pending_jobs: 0,
+        working_note: null,
+        presence: "offline",
+        enabled: true,
+        expires_at: null,
+        expired: false,
+        revoked: false,
+        tool_limit_mode: "off",
+        allowed_tools: []
+      }
+    ];
+    const events: Record<string, unknown>[] = [
+      {
+        sequence: 1,
+        timestamp: "2026-12-12T00:00:00Z",
+        action_name: "swarmlite.spawn",
+        decision_code: "spawn-allowed",
+        message: "Spawned agent @claude (Claude) in room r1"
+      }
+    ];
+    const json = (data: unknown, status = 200) =>
+      new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+    const swarmlitePayload = () => ({
+      max_agents: maxAgents,
+      default_ttl_seconds: null,
+      stopped_all: stoppedAll,
+      stopped_reason: stoppedAll ? "Stopped from Round Table" : null,
+      stopped_at: stoppedAll ? "2026-12-12T00:01:00Z" : null,
+      controller_enabled: false,
+      controller_url: null,
+      controller_timeout_ms: 2000,
+      active_agents: seats.length
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init: RequestInit = {}) => {
+        const url = new URL(String(input));
+        const method = init.method ?? "GET";
+        const body = init.body ? JSON.parse(String(init.body)) : undefined;
+        const path = url.pathname;
+        if (path === "/roundtable/rooms" && method === "GET") return json({ rooms: [room] });
+        if (path === "/roundtable/rooms/r1" && method === "GET") return json({ ...room, paused: stoppedAll, seats, jobs: [] });
+        if (path === "/roundtable/rooms/r1/messages" && method === "GET") return json({ messages: [] });
+        if (path === "/roundtable/swarmlite/status" && method === "GET") return json(swarmlitePayload());
+        if (path === "/roundtable/activity" && method === "GET") return json({ events, count: events.length });
+        if (path === "/roundtable/stop-all" && method === "POST") {
+          stoppedAll = true;
+          events.push({
+            sequence: events.length + 1,
+            timestamp: "2026-12-12T00:01:00Z",
+            action_name: "swarmlite.stop_all",
+            decision_code: "stop-all-activated",
+            message: "Stop All activated"
+          });
+          return json(swarmlitePayload());
+        }
+        if (path === "/roundtable/resume-all" && method === "POST") {
+          stoppedAll = false;
+          return json(swarmlitePayload());
+        }
+        if (path === "/roundtable/swarmlite/settings" && method === "PATCH") {
+          maxAgents = (body as { max_agents: number | null }).max_agents;
+          return json(swarmlitePayload());
+        }
+        if (path === "/roundtable/rooms/r1/seats/s1" && method === "PATCH") {
+          const patch = body as { enabled?: boolean; tool_limit_mode?: string };
+          if (typeof patch.enabled === "boolean") seats[0].enabled = patch.enabled;
+          if (typeof patch.tool_limit_mode === "string") seats[0].tool_limit_mode = patch.tool_limit_mode;
+          return json(seats[0]);
+        }
+        return json({ detail: "not found" }, 404);
+      })
+    );
+
+    render(<RoundTableRoom />);
+
+    expect(await screen.findByText(/spawn-allowed/i)).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop All" }));
+    const banner = await screen.findByRole("alert");
+    expect(within(banner).getByText(/Stop All is active/i)).toBeDefined();
+    expect(await screen.findByText(/stop-all-activated/i)).toBeDefined();
+
+    fireEvent.click(within(banner).getByRole("button", { name: "Resume All" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+
+    fireEvent.click(screen.getByRole("button", { name: "Turn off Claude" }));
+    expect(await screen.findByText(/Switched off/i)).toBeDefined();
+
+    fireEvent.change(screen.getByLabelText("Tool limit mode for Claude"), { target: { value: "enforce" } });
+    await waitFor(() => expect((screen.getByLabelText("Tool limit mode for Claude") as HTMLSelectElement).value).toBe("enforce"));
+  });
+});

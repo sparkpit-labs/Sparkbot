@@ -23,10 +23,15 @@ from pydantic import BaseModel, Field
 
 from app.core.local_access import require_local_host
 from app.services.roundtable_store import (
+    _UNCHANGED,
     JobConflict,
+    RoundtableConflict,
     RoundtableError,
+    RoundtableForbidden,
+    RoundtableLocked,
     RoundtableNotFound,
     RoundtableStore,
+    RoundtableUnavailable,
 )
 
 router = APIRouter(prefix="/roundtable", tags=["roundtable"])
@@ -37,6 +42,20 @@ LONG_POLL_STEP_SECONDS = 1.0
 
 def store() -> RoundtableStore:
     return RoundtableStore()
+
+
+def _fail(error: Exception) -> HTTPException:
+    if isinstance(error, RoundtableNotFound):
+        return HTTPException(status.HTTP_404_NOT_FOUND, str(error))
+    if isinstance(error, RoundtableConflict):
+        return HTTPException(status.HTTP_409_CONFLICT, str(error))
+    if isinstance(error, RoundtableForbidden):
+        return HTTPException(status.HTTP_403_FORBIDDEN, str(error))
+    if isinstance(error, RoundtableLocked):
+        return HTTPException(status.HTTP_423_LOCKED, str(error))
+    if isinstance(error, RoundtableUnavailable):
+        return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(error))
+    return HTTPException(status.HTTP_400_BAD_REQUEST, str(error))
 
 
 def require_owner(
@@ -51,16 +70,25 @@ def require_owner(
 def require_seat(request: Request, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     require_local_host(request)
     scheme, _, key = (authorization or "").partition(" ")
-    seat = store().authenticate_seat(key.strip()) if scheme.lower() == "bearer" else None
+    if scheme.lower() != "bearer":
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or removed seat key")
+    try:
+        seat = store().authenticate_seat(key.strip())
+    except (RoundtableForbidden, RoundtableLocked, RoundtableError) as error:
+        raise _fail(error) from error
     if seat is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or removed seat key")
     return seat
 
 
-def _fail(error: Exception) -> HTTPException:
-    if isinstance(error, RoundtableNotFound):
-        return HTTPException(status.HTTP_404_NOT_FOUND, str(error))
-    return HTTPException(status.HTTP_400_BAD_REQUEST, str(error))
+def require_seat_key_only(request: Request, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Authenticate seat key without blocking inactive seats yet, so tool checks can log blocks."""
+    require_local_host(request)
+    scheme, _, key = (authorization or "").partition(" ")
+    seat = store().authenticate_seat(key.strip(), allow_inactive=True) if scheme.lower() == "bearer" else None
+    if seat is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or removed seat key")
+    return seat
 
 
 def _conflict(error: JobConflict) -> JSONResponse:
@@ -74,6 +102,42 @@ class RoomCreate(BaseModel):
 class SeatCreate(BaseModel):
     display_name: str = Field(min_length=1, max_length=60)
     slug: str = Field(min_length=2, max_length=31)
+    expires_at: str | None = Field(default=None, max_length=64)
+    ttl_seconds: int | None = Field(default=None, ge=1, le=31_536_000)
+    tool_limit_mode: str = Field(default="off", max_length=16)
+    allowed_tools: list[str] = Field(default_factory=list)
+
+
+class SeatUpdate(BaseModel):
+    enabled: bool | None = None
+    expires_at: str | None = Field(default=None, max_length=64)
+    ttl_seconds: int | None = Field(default=None, ge=1, le=31_536_000)
+    tool_limit_mode: str | None = Field(default=None, max_length=16)
+    allowed_tools: list[str] | None = None
+
+
+class SwarmliteSettingsUpdate(BaseModel):
+    max_agents: int | None = None
+    default_ttl_seconds: int | None = None
+    controller_enabled: bool | None = None
+    controller_url: str | None = Field(default=None, max_length=300)
+    controller_timeout_ms: int | None = None
+
+
+class StopAllBody(BaseModel):
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class RevokeSeatBody(BaseModel):
+    seat_id: str | None = Field(default=None, max_length=64)
+    room_id: str | None = Field(default=None, max_length=64)
+    slug: str | None = Field(default=None, max_length=31)
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class ToolCheckBody(BaseModel):
+    tool_name: str = Field(min_length=1, max_length=120)
+    arguments_summary: str | None = Field(default=None, max_length=200)
 
 
 class OwnerMessage(BaseModel):
@@ -110,6 +174,56 @@ class FailBody(ClaimBody):
 # -- owner ------------------------------------------------------------------
 
 owner = APIRouter(dependencies=[Depends(require_owner)])
+
+
+@owner.get("/swarmlite/status")
+def swarmlite_status() -> dict[str, Any]:
+    return store().get_swarmlite_status()
+
+
+@owner.patch("/swarmlite/settings")
+def update_swarmlite_settings(payload: SwarmliteSettingsUpdate) -> dict[str, Any]:
+    fields = payload.model_fields_set
+    try:
+        return store().update_swarmlite_settings(
+            max_agents=payload.max_agents if "max_agents" in fields else _UNCHANGED,
+            default_ttl_seconds=payload.default_ttl_seconds if "default_ttl_seconds" in fields else _UNCHANGED,
+            controller_enabled=payload.controller_enabled if "controller_enabled" in fields else _UNCHANGED,
+            controller_url=payload.controller_url if "controller_url" in fields else _UNCHANGED,
+            controller_timeout_ms=payload.controller_timeout_ms if "controller_timeout_ms" in fields else _UNCHANGED,
+        )
+    except (RoundtableError, RoundtableConflict, RoundtableForbidden, RoundtableLocked, RoundtableUnavailable, RoundtableNotFound) as error:
+        raise _fail(error) from error
+
+
+@owner.post("/stop-all")
+def stop_all_agents(payload: StopAllBody | None = None) -> dict[str, Any]:
+    reason = payload.reason if payload is not None else None
+    return store().stop_all(reason=reason)
+
+
+@owner.post("/resume-all")
+def resume_all_agents() -> dict[str, Any]:
+    return store().resume_all()
+
+
+@owner.get("/activity")
+def list_activity(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+    events = store().list_activity(limit=limit)
+    return {"events": events, "count": len(events)}
+
+
+@owner.post("/swarmlite/revoke")
+def revoke_seat(payload: RevokeSeatBody) -> dict[str, Any]:
+    try:
+        return store().revoke_seat(
+            seat_id=payload.seat_id,
+            room_id=payload.room_id,
+            slug=payload.slug,
+            reason=payload.reason,
+        )
+    except (RoundtableError, RoundtableNotFound, RoundtableConflict) as error:
+        raise _fail(error) from error
 
 
 @owner.get("/rooms")
@@ -163,7 +277,7 @@ def post_message(room_id: str, payload: OwnerMessage) -> dict:
 def pause_room(room_id: str, payload: PauseBody) -> dict:
     try:
         return store().set_paused(room_id, payload.paused)
-    except (RoundtableError, RoundtableNotFound) as error:
+    except (RoundtableError, RoundtableNotFound, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
@@ -178,12 +292,37 @@ def list_seats(room_id: str) -> dict:
 @owner.post("/rooms/{room_id}/seats", status_code=status.HTTP_201_CREATED)
 def create_seat(room_id: str, payload: SeatCreate) -> dict:
     try:
-        return store().create_seat(room_id, payload.display_name, payload.slug)
+        return store().create_seat(
+            room_id,
+            payload.display_name,
+            payload.slug,
+            expires_at=payload.expires_at,
+            ttl_seconds=payload.ttl_seconds,
+            tool_limit_mode=payload.tool_limit_mode,
+            allowed_tools=payload.allowed_tools,
+        )
     except RoundtableError as error:
         if "already in this room" in str(error):
             raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
         raise _fail(error) from error
-    except RoundtableNotFound as error:
+    except (RoundtableNotFound, RoundtableConflict, RoundtableForbidden, RoundtableLocked, RoundtableUnavailable) as error:
+        raise _fail(error) from error
+
+
+@owner.patch("/rooms/{room_id}/seats/{seat_id}")
+def update_seat(room_id: str, seat_id: str, payload: SeatUpdate) -> dict:
+    fields = payload.model_fields_set
+    try:
+        return store().update_seat(
+            room_id,
+            seat_id,
+            enabled=payload.enabled if "enabled" in fields else _UNCHANGED,
+            expires_at=payload.expires_at if "expires_at" in fields else _UNCHANGED,
+            ttl_seconds=payload.ttl_seconds if "ttl_seconds" in fields else _UNCHANGED,
+            tool_limit_mode=payload.tool_limit_mode if "tool_limit_mode" in fields else _UNCHANGED,
+            allowed_tools=payload.allowed_tools if "allowed_tools" in fields else _UNCHANGED,
+        )
+    except (RoundtableError, RoundtableNotFound, RoundtableConflict, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
@@ -191,7 +330,7 @@ def create_seat(room_id: str, payload: SeatCreate) -> dict:
 def rotate_seat(room_id: str, seat_id: str) -> dict:
     try:
         return store().rotate_seat_key(room_id, seat_id)
-    except (RoundtableError, RoundtableNotFound) as error:
+    except (RoundtableError, RoundtableNotFound, RoundtableConflict) as error:
         raise _fail(error) from error
 
 
@@ -212,9 +351,26 @@ seat_router = APIRouter(prefix="/seat")
 @seat_router.get("/me")
 def seat_me(seat: dict = Depends(require_seat)) -> dict:
     return {
-        "seat": {"id": seat["id"], "slug": seat["slug"], "display_name": seat["display_name"], "kind": "agent"},
+        "seat": {
+            "id": seat["id"],
+            "slug": seat["slug"],
+            "display_name": seat["display_name"],
+            "kind": "agent",
+            "enabled": seat.get("enabled", True),
+            "expires_at": seat.get("expires_at"),
+            "tool_limit_mode": seat.get("tool_limit_mode", "off"),
+            "allowed_tools": seat.get("allowed_tools", []),
+        },
         "rooms": [{"id": seat["room_id"], "name": seat["room_name"], "role": "agent"}],
     }
+
+
+@seat_router.post("/tools/check")
+def seat_check_tool(payload: ToolCheckBody, seat: dict = Depends(require_seat_key_only)) -> dict:
+    try:
+        return store().check_seat_tool(seat, payload.tool_name, payload.arguments_summary)
+    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
+        raise _fail(error) from error
 
 
 @seat_router.get("/messages")
@@ -242,7 +398,10 @@ def next_job(request: Request, wait: int = Query(default=0, ge=0, le=LONG_POLL_M
     while True:
         if shutdown is not None and shutdown.is_set():
             return Response(status_code=status.HTTP_204_NO_CONTENT)
-        job = rt.claim_next(seat)
+        try:
+            job = rt.claim_next(seat)
+        except (RoundtableForbidden, RoundtableLocked, RoundtableUnavailable) as error:
+            raise _fail(error) from error
         if job is not None:
             return {"job": job}
         if time.monotonic() >= deadline:

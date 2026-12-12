@@ -17,6 +17,7 @@ export type RoundtableRoom = {
 };
 
 export type RoundtablePresence = "online" | "working" | "offline";
+export type ToolLimitMode = "off" | "observe" | "enforce";
 
 export type RoundtableSeat = {
   id: string;
@@ -28,6 +29,12 @@ export type RoundtableSeat = {
   pending_jobs: number;
   working_note: string | null;
   presence: RoundtablePresence;
+  enabled?: boolean;
+  expires_at?: string | null;
+  expired?: boolean;
+  revoked?: boolean;
+  tool_limit_mode?: ToolLimitMode;
+  allowed_tools?: string[];
 };
 
 export type NewRoundtableSeat = RoundtableSeat & { key: string };
@@ -42,6 +49,42 @@ export type RoundtableMessage = {
   content: string;
   reply_to_id: string | null;
   created_at: string;
+};
+
+export type SwarmliteStatus = {
+  max_agents: number | null;
+  default_ttl_seconds: number | null;
+  stopped_all: boolean;
+  stopped_reason: string | null;
+  stopped_at: string | null;
+  controller_enabled: boolean;
+  controller_url: string | null;
+  controller_timeout_ms: number;
+  active_agents: number;
+};
+
+export type ActivityEvent = {
+  sequence: number;
+  timestamp: string;
+  action_name: string;
+  decision_code: string;
+  message: string;
+  payload?: Record<string, unknown>;
+};
+
+export type SeatCreateOptions = {
+  ttl_seconds?: number;
+  expires_at?: string;
+  tool_limit_mode?: ToolLimitMode;
+  allowed_tools?: string[];
+};
+
+export type SeatUpdatePayload = {
+  enabled?: boolean;
+  expires_at?: string | null;
+  ttl_seconds?: number | null;
+  tool_limit_mode?: ToolLimitMode;
+  allowed_tools?: string[];
 };
 
 function owner<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -92,10 +135,27 @@ export function setPaused(roomId: string, paused: boolean): Promise<RoundtableRo
   return owner<RoundtableRoom>(`/roundtable/rooms/${roomId}/pause`, { method: "POST", body: JSON.stringify({ paused }) });
 }
 
-export function createSeat(roomId: string, displayName: string, slug: string): Promise<NewRoundtableSeat> {
+export function createSeat(
+  roomId: string,
+  displayName: string,
+  slug: string,
+  options?: SeatCreateOptions
+): Promise<NewRoundtableSeat> {
+  const body: Record<string, unknown> = { display_name: displayName, slug };
+  if (options?.ttl_seconds) body.ttl_seconds = options.ttl_seconds;
+  if (options?.expires_at) body.expires_at = options.expires_at;
+  if (options?.tool_limit_mode && options.tool_limit_mode !== "off") body.tool_limit_mode = options.tool_limit_mode;
+  if (options?.allowed_tools?.length) body.allowed_tools = options.allowed_tools;
   return owner<NewRoundtableSeat>(`/roundtable/rooms/${roomId}/seats`, {
     method: "POST",
-    body: JSON.stringify({ display_name: displayName, slug })
+    body: JSON.stringify(body)
+  });
+}
+
+export function updateSeat(roomId: string, seatId: string, payload: SeatUpdatePayload): Promise<RoundtableSeat> {
+  return owner<RoundtableSeat>(`/roundtable/rooms/${roomId}/seats/${seatId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload)
   });
 }
 
@@ -105,6 +165,40 @@ export function rotateSeatKey(roomId: string, seatId: string): Promise<NewRoundt
 
 export async function deleteSeat(roomId: string, seatId: string): Promise<void> {
   await owner<void>(`/roundtable/rooms/${roomId}/seats/${seatId}`, { method: "DELETE" });
+}
+
+export function getSwarmliteStatus(): Promise<SwarmliteStatus> {
+  return owner<SwarmliteStatus>("/roundtable/swarmlite/status");
+}
+
+export function updateSwarmliteSettings(payload: {
+  max_agents?: number | null;
+  default_ttl_seconds?: number | null;
+  controller_enabled?: boolean;
+  controller_url?: string | null;
+}): Promise<SwarmliteStatus> {
+  return owner<SwarmliteStatus>("/roundtable/swarmlite/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload)
+  });
+}
+
+export function stopAllAgents(reason?: string): Promise<SwarmliteStatus> {
+  return owner<SwarmliteStatus>("/roundtable/stop-all", {
+    method: "POST",
+    body: JSON.stringify(reason ? { reason } : {})
+  });
+}
+
+export function resumeAllAgents(): Promise<SwarmliteStatus> {
+  return owner<SwarmliteStatus>("/roundtable/resume-all", {
+    method: "POST"
+  });
+}
+
+export async function listActivity(limit = 30): Promise<ActivityEvent[]> {
+  const payload = await owner<{ events?: unknown }>(`/roundtable/activity?limit=${limit}`);
+  return Array.isArray(payload?.events) ? (payload.events as ActivityEvent[]) : [];
 }
 
 export function suggestSlug(name: string): string {
