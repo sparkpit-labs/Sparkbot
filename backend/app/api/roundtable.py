@@ -394,28 +394,24 @@ def seat_check_tool(payload: ToolCheckBody, seat: dict = Depends(require_seat_ke
 def seat_messages(
     after: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
-    seat: dict = Depends(require_seat),
+    seat: dict = Depends(require_seat_key_only),
 ) -> dict:
-    rt = store()
     try:
-        rt.check_seat_tool(seat, "roundtable_read")
-        return {"messages": rt.list_messages(seat["room_id"], after, limit)}
+        return {"messages": store().seat_list_messages(seat["id"], after, limit)}
     except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
 @seat_router.post("/messages", status_code=status.HTTP_201_CREATED)
-def seat_post(payload: SeatMessage, seat: dict = Depends(require_seat)) -> dict:
-    rt = store()
+def seat_post(payload: SeatMessage, seat: dict = Depends(require_seat_key_only)) -> dict:
     try:
-        rt.check_seat_tool(seat, "roundtable_post")
-        return rt.post_seat_message(seat, payload.content, payload.reply_to_id)
+        return store().seat_post_message(seat["id"], payload.content, payload.reply_to_id)
     except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
 @seat_router.get("/jobs/next", response_model=None)
-def next_job(request: Request, wait: int = Query(default=0, ge=0, le=LONG_POLL_MAX_SECONDS), seat: dict = Depends(require_seat)) -> Any:
+def next_job(request: Request, wait: int = Query(default=0, ge=0, le=LONG_POLL_MAX_SECONDS), seat: dict = Depends(require_seat_key_only)) -> Any:
     rt = store()
     deadline = time.monotonic() + wait
     shutdown = getattr(request.app.state, "desktop_shutdown", None)
@@ -437,32 +433,32 @@ def next_job(request: Request, wait: int = Query(default=0, ge=0, le=LONG_POLL_M
 
 
 @seat_router.post("/jobs/{job_id}/heartbeat", response_model=None)
-def job_heartbeat(job_id: str, payload: HeartbeatBody, seat: dict = Depends(require_seat)) -> Any:
+def job_heartbeat(job_id: str, payload: HeartbeatBody, seat: dict = Depends(require_seat_key_only)) -> Any:
     try:
         return {"job": store().heartbeat(seat, job_id, payload.claim_token, payload.note)}
     except JobConflict as error:
         return _conflict(error)
-    except (RoundtableError, RoundtableNotFound) as error:
+    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
 @seat_router.post("/jobs/{job_id}/complete", response_model=None)
-def job_complete(job_id: str, payload: CompleteBody, seat: dict = Depends(require_seat)) -> Any:
+def job_complete(job_id: str, payload: CompleteBody, seat: dict = Depends(require_seat_key_only)) -> Any:
     try:
         return store().complete(seat, job_id, payload.claim_token, payload.content)
     except JobConflict as error:
         return _conflict(error)
-    except (RoundtableError, RoundtableNotFound) as error:
+    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
 @seat_router.post("/jobs/{job_id}/fail", response_model=None)
-def job_fail(job_id: str, payload: FailBody, seat: dict = Depends(require_seat)) -> Any:
+def job_fail(job_id: str, payload: FailBody, seat: dict = Depends(require_seat_key_only)) -> Any:
     try:
         return {"job": store().fail(seat, job_id, payload.claim_token, payload.error, payload.retry)}
     except JobConflict as error:
         return _conflict(error)
-    except (RoundtableError, RoundtableNotFound) as error:
+    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 

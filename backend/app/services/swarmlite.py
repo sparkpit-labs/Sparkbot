@@ -10,13 +10,13 @@ MIT License (see repository root LICENSE).
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
 import socket
-import urllib.error
+import ssl
 import urllib.parse
-import urllib.request
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -40,10 +40,6 @@ _COORDINATED_AUDIT_ENGINES: dict[Path, CommandCenterSafetyEngine] = {}
 
 class SwarmliteError(ValueError):
     """Invalid swarmlite configuration or request."""
-
-
-class ControllerRedirectBlocked(SwarmliteError):
-    """Raised when a local controller attempts to redirect a request."""
 
 
 def _parse_bool_env(name: str) -> bool | None:
@@ -102,23 +98,48 @@ def env_controller_timeout_ms() -> int:
 
 
 def validate_local_controller_url(url: str) -> str:
-    """Ensure the optional controller hook only targets a loopback endpoint."""
+    """Validate syntax, authority, port, and loopback host for the controller hook."""
     cleaned = (url or "").strip().rstrip("/")
     if not cleaned:
         raise SwarmliteError("controller_url is required when controller hook is enabled")
-    parsed = urllib.parse.urlparse(cleaned)
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+        raise SwarmliteError("Controller hook URL must not contain whitespace or control characters")
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError as error:
+        raise SwarmliteError("Controller hook URL is malformed") from error
     if parsed.scheme not in {"http", "https"}:
         raise SwarmliteError("Controller hook URL must use http or https")
-    if parsed.username or parsed.password:
+    if not parsed.netloc:
+        raise SwarmliteError("Controller hook URL is missing a host")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
         raise SwarmliteError("Controller hook URL must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise SwarmliteError("Controller hook URL must not include a query string or fragment")
+    # Reject trailing empty port like http://127.0.0.1: or http://[::1]:
+    authority = parsed.netloc
+    if authority.startswith("["):
+        if "]" not in authority:
+            raise SwarmliteError("Controller hook URL has malformed IPv6 authority")
+        after_bracket = authority.split("]", 1)[1]
+        if after_bracket == ":":
+            raise SwarmliteError("Controller hook URL has an empty port")
+    elif authority.endswith(":"):
+        raise SwarmliteError("Controller hook URL has an empty port")
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise SwarmliteError("Controller hook URL has an invalid port") from error
+    if port is not None and not (1 <= port <= 65535):
+        raise SwarmliteError("Controller hook URL port must be between 1 and 65535")
     host = (parsed.hostname or "").lower()
     if host not in LOOPBACK_HOSTS:
         raise SwarmliteError("Controller hook URL must be a local loopback address (127.0.0.1, localhost, or ::1)")
     return cleaned
 
 
-def verify_loopback_destination(url: str) -> str:
-    """Validate URL syntax and confirm every resolved IP address is loopback."""
+def resolve_loopback_target(url: str) -> tuple[urllib.parse.ParseResult, str, int, list[tuple[int, str]]]:
+    """Validate URL and resolve hostname once, confirming every address is loopback."""
     validated = validate_local_controller_url(url)
     parsed = urllib.parse.urlparse(validated)
     host = (parsed.hostname or "").lower()
@@ -129,15 +150,28 @@ def verify_loopback_destination(url: str) -> str:
         raise SwarmliteError(f"Could not resolve local controller host '{host}'") from error
     if not infos:
         raise SwarmliteError(f"Local controller host '{host}' resolved to no addresses")
+    verified: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
     for info in infos:
-        raw_ip = info[4][0].split("%", 1)[0]
+        family = int(info[0])
+        raw_ip = str(info[4][0]).split("%", 1)[0]
         try:
             addr = ipaddress.ip_address(raw_ip)
         except ValueError as error:
             raise SwarmliteError(f"Invalid resolved controller address '{raw_ip}'") from error
         if not addr.is_loopback:
             raise SwarmliteError(f"Controller host '{host}' resolved to non-loopback address")
-    return validated
+        entry = (family, raw_ip)
+        if entry not in seen:
+            seen.add(entry)
+            verified.append(entry)
+    return parsed, host, port, verified
+
+
+def verify_loopback_destination(url: str) -> str:
+    """Validate URL syntax and confirm every resolved IP address is loopback."""
+    parsed, _, _, _ = resolve_loopback_target(url)
+    return parsed.geturl()
 
 
 def validate_tool_limit_mode(mode: str) -> str:
@@ -264,86 +298,130 @@ def list_activity_events(
     return records[-limit:]
 
 
-# -- Local-only optional controller hook (no redirects, loopback verified) ---
+# -- Local-only optional controller hook (pinned loopback, no redirects) -----
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise ControllerRedirectBlocked(f"Controller redirects are not permitted (HTTP {code})")
+def _connect_pinned_socket(addresses: list[tuple[int, str]], port: int, timeout: float) -> socket.socket:
+    """Connect directly to one of the already-verified loopback IP addresses."""
+    last_error: OSError | None = None
+    for family, ip in addresses:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect((ip, port))
+            return sock
+        except OSError as error:
+            sock.close()
+            last_error = error
+    raise last_error or OSError("Could not connect to verified loopback controller address")
 
 
-class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
-    def http_open(self, req):
-        verify_loopback_destination(req.full_url)
-        return super().http_open(req)
+class _PinnedLoopbackHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        addresses: list[tuple[int, str]],
+        timeout: float,
+    ) -> None:
+        super().__init__(host=host, port=port, timeout=timeout)
+        self._pinned_addresses = addresses
+
+    def connect(self) -> None:
+        self.sock = _connect_pinned_socket(self._pinned_addresses, self.port, self.timeout)
 
 
-class _LoopbackHTTPSHandler(urllib.request.HTTPSHandler):
-    def https_open(self, req):
-        verify_loopback_destination(req.full_url)
-        return super().https_open(req)
+class _PinnedLoopbackHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        addresses: list[tuple[int, str]],
+        timeout: float,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(
+            host=host,
+            port=port,
+            timeout=timeout,
+            context=context or ssl.create_default_context(),
+        )
+        self._pinned_addresses = addresses
+
+    def connect(self) -> None:
+        raw_sock = _connect_pinned_socket(self._pinned_addresses, self.port, self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except BaseException:
+            raw_sock.close()
+            raise
 
 
 class LocalControllerHook:
     """Calls a local loopback controller when enabled.
 
-    Never follows HTTP redirects, never uses system proxies, verifies that the
-    final destination resolves strictly to loopback before opening a socket,
-    and fails closed on any invalid or unreachable destination.
+    Resolves the hostname once, verifies every resolved IP is loopback, dials
+    the verified IP directly (preventing DNS rebinding TOCTOU while preserving
+    HTTPS SNI and certificate hostname verification), never uses proxies, never
+    follows HTTP redirects, and requires explicit JSON booleans on decisions.
     """
 
     def __init__(self, url: str, timeout_ms: int = DEFAULT_CONTROLLER_TIMEOUT_MS) -> None:
         self.url = validate_local_controller_url(url)
         bounded = max(MIN_CONTROLLER_TIMEOUT_MS, min(int(timeout_ms), MAX_CONTROLLER_TIMEOUT_MS))
         self.timeout_seconds = bounded / 1000.0
-        self._opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _NoRedirectHandler(),
-            _LoopbackHTTPHandler(),
-            _LoopbackHTTPSHandler(),
-        )
 
     def _post(self, path: str, body: dict[str, Any]) -> tuple[int, Any]:
-        target_url = f"{self.url}{path}"
-        verify_loopback_destination(target_url)
+        parsed, host, port, addresses = resolve_loopback_target(self.url)
+        base_path = parsed.path.rstrip("/")
+        request_path = f"{base_path}{path}"
         encoded = json.dumps(body, ensure_ascii=True).encode("utf-8")
-        request = urllib.request.Request(
-            target_url,
-            data=encoded,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            method="POST",
-        )
+        headers = {
+            "Host": parsed.netloc,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Content-Length": str(len(encoded)),
+            "Connection": "close",
+        }
+        if parsed.scheme == "https":
+            conn: http.client.HTTPConnection = _PinnedLoopbackHTTPSConnection(
+                host=host,
+                port=port,
+                addresses=addresses,
+                timeout=self.timeout_seconds,
+            )
+        else:
+            conn = _PinnedLoopbackHTTPConnection(
+                host=host,
+                port=port,
+                addresses=addresses,
+                timeout=self.timeout_seconds,
+            )
         try:
-            with self._opener.open(request, timeout=self.timeout_seconds) as response:
-                raw = response.read().decode("utf-8", "replace")
-                status_code = response.status
-        except urllib.error.HTTPError as error:
-            raw = error.read().decode("utf-8", "replace")
-            status_code = error.code
+            conn.request("POST", request_path, body=encoded, headers=headers)
+            response = conn.getresponse()
+            status_code = response.status
+            raw = response.read(1_048_576).decode("utf-8", "replace")
+        finally:
+            conn.close()
         try:
-            parsed = json.loads(raw) if raw else {}
+            parsed_body = json.loads(raw) if raw else {}
         except ValueError:
-            parsed = {"raw": raw}
-        return status_code, parsed
+            parsed_body = {"raw": raw}
+        return status_code, parsed_body
 
     def authorize_start(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Request start approval from the local controller.
 
         Returns ``{"allowed": bool, "reachable": bool, "revoke": bool, "stop_all": bool, "reason": str}``.
-        Any redirect, non-loopback resolution, non-200 response, missing allow
-        flag, or timeout/connection failure refuses the start (fail-closed)
-        without raising an unhandled exception.
+        Any redirect, non-loopback resolution, non-200 response, non-boolean
+        control flag, or timeout/connection failure fails closed without
+        raising an unhandled exception.
         """
         try:
             status_code, data = self._post("/authorize", payload)
-        except ControllerRedirectBlocked as error:
-            return {
-                "allowed": False,
-                "reachable": True,
-                "revoke": False,
-                "stop_all": False,
-                "reason": str(error),
-            }
         except SwarmliteError as error:
             return {
                 "allowed": False,
@@ -352,7 +430,7 @@ class LocalControllerHook:
                 "stop_all": False,
                 "reason": str(error),
             }
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (http.client.HTTPException, TimeoutError, OSError):
             return {
                 "allowed": False,
                 "reachable": False,
@@ -376,13 +454,32 @@ class LocalControllerHook:
                 "stop_all": False,
                 "reason": "Local controller returned an invalid response",
             }
-        revoke = bool(data.get("revoke", False))
-        stop_all = bool(data.get("stop_all", False))
+
+        raw_revoke = data.get("revoke", False)
+        raw_stop_all = data.get("stop_all", False)
+        if not isinstance(raw_revoke, bool) or not isinstance(raw_stop_all, bool):
+            return {
+                "allowed": False,
+                "reachable": True,
+                "revoke": False,
+                "stop_all": False,
+                "reason": "Local controller returned a non-boolean control flag",
+            }
+
+        has_allowed = "allowed" in data
+        has_allow = "allow" in data
+        raw_allowed = data["allowed"] if has_allowed else (data["allow"] if has_allow else False)
+        if not isinstance(raw_allowed, bool):
+            return {
+                "allowed": False,
+                "reachable": True,
+                "revoke": False,
+                "stop_all": False,
+                "reason": "Local controller returned a non-boolean allow flag",
+            }
+
         reason = str(data.get("reason") or data.get("detail") or "").strip()
-        allowed_flag = data.get("allowed")
-        if allowed_flag is None:
-            allowed_flag = data.get("allow")
-        if status_code == 200 and allowed_flag is True and not revoke and not stop_all:
+        if status_code == 200 and raw_allowed is True and raw_revoke is False and raw_stop_all is False:
             return {
                 "allowed": True,
                 "reachable": True,
@@ -393,8 +490,8 @@ class LocalControllerHook:
         return {
             "allowed": False,
             "reachable": True,
-            "revoke": revoke,
-            "stop_all": stop_all,
+            "revoke": raw_revoke,
+            "stop_all": raw_stop_all,
             "reason": reason or f"Controller denied start (HTTP {status_code})",
         }
 
@@ -402,7 +499,7 @@ class LocalControllerHook:
         """Notify the local controller about Stop All or per-agent stop. Never raises."""
         try:
             status_code, data = self._post("/stop", payload)
-        except (SwarmliteError, urllib.error.URLError, TimeoutError, OSError) as error:
+        except (SwarmliteError, http.client.HTTPException, TimeoutError, OSError) as error:
             return {"notified": False, "reason": str(error) or "Local controller did not respond"}
         if 300 <= status_code < 400:
             return {"notified": False, "status": status_code, "reason": f"Controller redirects are not permitted (HTTP {status_code})"}

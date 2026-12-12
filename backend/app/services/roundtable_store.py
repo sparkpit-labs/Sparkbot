@@ -574,49 +574,81 @@ class RoundtableStore:
 
         return self.get_swarmlite_status()
 
-    def stop_all(self, reason: str | None = None, *, source: str = "owner", requester: str | None = None) -> dict[str, Any]:
+    def stop_all(
+        self,
+        reason: str | None = None,
+        *,
+        source: str = "owner",
+        requester: str | None = None,
+        expected_controller_url: str | None = None,
+    ) -> dict[str, Any]:
         now = _iso(_now())
         cleaned_source = "controller" if (source or "").strip().lower() == "controller" else "owner"
         cleaned_requester = (requester or "").strip()[:60] or cleaned_source
         default_reason = "Controller activated Stop All" if cleaned_source == "controller" else "Operator activated Stop All"
         cleaned_reason = (reason or "").strip()[:200] or default_reason
+        ignored_stale_controller = False
+        stopped_rooms = 0
+        cancelled_jobs = 0
         with self._tx() as connection:
             self._ensure_state_row(connection, now)
             state = self._read_swarmlite_state(connection)
-            connection.execute(
-                """
-                UPDATE swarmlite_state
-                SET stopped_all = 1, stopped_reason = ?, stopped_at = ?, updated_at = ?
-                WHERE id = 1
-                """,
-                (cleaned_reason, now, now),
-            )
-            rooms = connection.execute("SELECT id, paused FROM roundtable_rooms").fetchall()
-            stopped_rooms = 0
-            for room in rooms:
-                if not room["paused"]:
-                    connection.execute(
-                        "UPDATE roundtable_rooms SET paused = 1, paused_by_stop_all = 1, updated_at = ? WHERE id = ?",
-                        (now, room["id"]),
-                    )
-                    stopped_rooms += 1
-                self._insert_message(
-                    connection,
-                    room["id"],
-                    "system",
-                    None,
-                    "Roundtable",
-                    f"Stop All activated ({cleaned_reason}). All agents and active meetings are stopped until Resume All.",
-                    None,
+            if expected_controller_url is not None and (
+                not state["controller_enabled"] or state["controller_url"] != expected_controller_url
+            ):
+                ignored_stale_controller = True
+            else:
+                connection.execute(
+                    """
+                    UPDATE swarmlite_state
+                    SET stopped_all = 1, stopped_reason = ?, stopped_at = ?, updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (cleaned_reason, now, now),
                 )
-            cancelled_jobs = connection.execute(
-                """
-                UPDATE roundtable_jobs
-                SET status = 'cancelled', reason = 'stop_all', claim_hash = NULL, note = NULL, updated_at = ?
-                WHERE status IN ('pending', 'claimed')
-                """,
-                (now,),
-            ).rowcount
+                rooms = connection.execute("SELECT id, paused FROM roundtable_rooms").fetchall()
+                for room in rooms:
+                    if not room["paused"]:
+                        connection.execute(
+                            "UPDATE roundtable_rooms SET paused = 1, paused_by_stop_all = 1, updated_at = ? WHERE id = ?",
+                            (now, room["id"]),
+                        )
+                        stopped_rooms += 1
+                    self._insert_message(
+                        connection,
+                        room["id"],
+                        "system",
+                        None,
+                        "Roundtable",
+                        f"Stop All activated ({cleaned_reason}). All agents and active meetings are stopped until Resume All.",
+                        None,
+                    )
+                cancelled_jobs = connection.execute(
+                    """
+                    UPDATE roundtable_jobs
+                    SET status = 'cancelled', reason = 'stop_all', claim_hash = NULL, note = NULL, updated_at = ?
+                    WHERE status IN ('pending', 'claimed')
+                    """,
+                    (now,),
+                ).rowcount
+
+        if ignored_stale_controller:
+            self._log_event(
+                action_name="swarmlite.controller",
+                decision_code="controller-command-ignored",
+                message="Ignored Stop All command from stale or disabled controller",
+                allowed=False,
+                payload={"command": "stop_all", "expected_controller_url": expected_controller_url},
+            )
+            return {
+                **self.get_swarmlite_status(),
+                "applied": False,
+                "source": cleaned_source,
+                "requester": cleaned_requester,
+                "stopped_rooms": 0,
+                "cancelled_jobs": 0,
+                "controller_notified": None,
+            }
 
         self._log_event(
             action_name="swarmlite.stop_all",
@@ -665,6 +697,7 @@ class RoundtableStore:
 
         return {
             **self.get_swarmlite_status(),
+            "applied": True,
             "source": cleaned_source,
             "requester": cleaned_requester,
             "stopped_rooms": stopped_rooms,
@@ -730,54 +763,78 @@ class RoundtableStore:
         room_id: str | None = None,
         slug: str | None = None,
         reason: str | None = None,
+        expected_controller_url: str | None = None,
     ) -> dict[str, Any]:
         now = _iso(_now())
         cleaned_reason = (reason or "").strip()[:200] or "Revoked by controller"
+        ignored_stale_controller = False
+        row = None
+        cancelled = 0
         with self._tx() as connection:
-            if seat_id:
-                row = connection.execute("SELECT * FROM roundtable_seats WHERE id = ?", (seat_id,)).fetchone()
-            elif room_id and slug:
-                row = connection.execute(
-                    "SELECT * FROM roundtable_seats WHERE room_id = ? AND slug = ?",
-                    (room_id, slug.strip().lower()),
-                ).fetchone()
-            elif slug:
-                row = connection.execute(
-                    "SELECT * FROM roundtable_seats WHERE slug = ? ORDER BY created_at DESC LIMIT 1",
-                    (slug.strip().lower(),),
-                ).fetchone()
-            else:
-                raise RoundtableError("seat_id or slug is required to revoke an agent")
+            if expected_controller_url is not None:
+                state = self._read_swarmlite_state(connection)
+                if not state["controller_enabled"] or state["controller_url"] != expected_controller_url:
+                    ignored_stale_controller = True
+            if not ignored_stale_controller:
+                if seat_id:
+                    row = connection.execute("SELECT * FROM roundtable_seats WHERE id = ?", (seat_id,)).fetchone()
+                elif room_id and slug:
+                    row = connection.execute(
+                        "SELECT * FROM roundtable_seats WHERE room_id = ? AND slug = ?",
+                        (room_id, slug.strip().lower()),
+                    ).fetchone()
+                elif slug:
+                    row = connection.execute(
+                        "SELECT * FROM roundtable_seats WHERE slug = ? ORDER BY created_at DESC LIMIT 1",
+                        (slug.strip().lower(),),
+                    ).fetchone()
+                else:
+                    raise RoundtableError("seat_id or slug is required to revoke an agent")
 
-            if row is None:
-                raise RoundtableNotFound("Seat not found")
+                if row is None:
+                    raise RoundtableNotFound("Seat not found")
 
-            # Rotate key hash to an unrecoverable random value and mark revoked + disabled.
-            connection.execute(
-                """
-                UPDATE roundtable_seats
-                SET enabled = 0, revoked_at = ?, key_hash = ?
-                WHERE id = ?
-                """,
-                (now, _hash(secrets.token_urlsafe(32)), row["id"]),
+                # Rotate key hash to an unrecoverable random value and mark revoked + disabled.
+                connection.execute(
+                    """
+                    UPDATE roundtable_seats
+                    SET enabled = 0, revoked_at = ?, key_hash = ?
+                    WHERE id = ?
+                    """,
+                    (now, _hash(secrets.token_urlsafe(32)), row["id"]),
+                )
+                cancelled = connection.execute(
+                    """
+                    UPDATE roundtable_jobs
+                    SET status = 'cancelled', reason = 'revoked', claim_hash = NULL, note = NULL, updated_at = ?
+                    WHERE seat_id = ? AND status IN ('pending', 'claimed')
+                    """,
+                    (now, row["id"]),
+                ).rowcount
+                self._insert_message(
+                    connection,
+                    row["room_id"],
+                    "system",
+                    None,
+                    "Roundtable",
+                    f"@{row['slug']} was revoked ({cleaned_reason}). Cancelled {cancelled} open job(s).",
+                    None,
+                )
+
+        if ignored_stale_controller:
+            self._log_event(
+                action_name="swarmlite.controller",
+                decision_code="controller-command-ignored",
+                message="Ignored revoke command from stale or disabled controller",
+                allowed=False,
+                payload={"command": "revoke", "seat_id": seat_id, "expected_controller_url": expected_controller_url},
             )
-            cancelled = connection.execute(
-                """
-                UPDATE roundtable_jobs
-                SET status = 'cancelled', reason = 'revoked', claim_hash = NULL, note = NULL, updated_at = ?
-                WHERE seat_id = ? AND status IN ('pending', 'claimed')
-                """,
-                (now, row["id"]),
-            ).rowcount
-            self._insert_message(
-                connection,
-                row["room_id"],
-                "system",
-                None,
-                "Roundtable",
-                f"@{row['slug']} was revoked ({cleaned_reason}). Cancelled {cancelled} open job(s).",
-                None,
-            )
+            return {
+                "applied": False,
+                "revoked": False,
+                "reason": cleaned_reason,
+                "cancelled_jobs": 0,
+            }
 
         self._log_event(
             action_name="swarmlite.revoke",
@@ -794,6 +851,7 @@ class RoundtableStore:
         )
         return {
             "seat": self.get_seat(row["room_id"], row["id"]),
+            "applied": True,
             "revoked": True,
             "reason": cleaned_reason,
             "cancelled_jobs": cancelled,
@@ -923,12 +981,24 @@ class RoundtableStore:
             )
             raise RoundtableLocked("Stop All is active. Resume All before adding agents.")
 
-        resolved_expires_at = _resolve_expiry(
-            now=now,
-            expires_at=expires_at,
-            ttl_seconds=ttl_seconds,
-            default_ttl_seconds=state["default_ttl_seconds"],
-        )
+        if expires_at is not None and ttl_seconds is not None:
+            raise RoundtableError("Provide either expires_at or ttl_seconds, not both")
+
+        effective_ttl: int | None = None
+        absolute_expires_at: str | None = None
+        if ttl_seconds is not None:
+            if ttl_seconds < 1:
+                raise RoundtableError("ttl_seconds must be a positive integer")
+            effective_ttl = int(ttl_seconds)
+            preview_expires_at: str | None = _iso(now + timedelta(seconds=effective_ttl))
+        elif expires_at is not None:
+            absolute_expires_at = _resolve_expiry(now=now, expires_at=expires_at)
+            preview_expires_at = absolute_expires_at
+        elif state["default_ttl_seconds"] is not None:
+            effective_ttl = int(state["default_ttl_seconds"])
+            preview_expires_at = _iso(now + timedelta(seconds=effective_ttl))
+        else:
+            preview_expires_at = None
 
         max_agents = state["max_agents"]
         if max_agents is not None and active_count >= max_agents:
@@ -950,7 +1020,8 @@ class RoundtableStore:
 
         authorized_controller_url: str | None = None
         if state["controller_enabled"]:
-            if not state["controller_url"]:
+            consulted_url = state["controller_url"]
+            if not consulted_url:
                 self._log_event(
                     action_name="swarmlite.controller",
                     decision_code="controller-unreachable",
@@ -960,7 +1031,7 @@ class RoundtableStore:
                 )
                 raise RoundtableUnavailable("Local controller is enabled without a valid loopback URL")
             try:
-                hook = LocalControllerHook(state["controller_url"], state["controller_timeout_ms"])
+                hook = LocalControllerHook(consulted_url, state["controller_timeout_ms"])
             except SwarmliteError as error:
                 self._log_event(
                     action_name="swarmlite.controller",
@@ -978,14 +1049,22 @@ class RoundtableStore:
                     "display_name": display_name,
                     "role": cleaned_role,
                     "requester": cleaned_requester,
-                    "expires_at": resolved_expires_at,
+                    "expires_at": preview_expires_at,
+                    "ttl_seconds": effective_ttl,
                     "tool_limit_mode": mode,
                 }
             )
             if not decision["allowed"]:
-                if decision.get("stop_all"):
-                    self.stop_all(reason=decision["reason"], source="controller", requester="controller")
-                    raise RoundtableLocked(f"Controller activated Stop All: {decision['reason']}")
+                if decision.get("stop_all") is True:
+                    stop_res = self.stop_all(
+                        reason=decision["reason"],
+                        source="controller",
+                        requester="controller",
+                        expected_controller_url=consulted_url,
+                    )
+                    if stop_res.get("applied", True):
+                        raise RoundtableLocked(f"Controller activated Stop All: {decision['reason']}")
+                    raise RoundtableConflict("Controller settings changed during authorization; retry adding the agent")
                 if not decision["reachable"]:
                     self._log_event(
                         action_name="swarmlite.controller",
@@ -1003,52 +1082,80 @@ class RoundtableStore:
                     payload={"room_id": room_id, "slug": slug, "event": "seat_start", "reason": decision["reason"]},
                 )
                 raise RoundtableForbidden(f"Controller denied agent start: {decision['reason']}")
-            authorized_controller_url = state["controller_url"]
+            authorized_controller_url = consulted_url
 
         seat_id = new_id()
         secret = secrets.token_urlsafe(32)
-        now_iso = _iso(_now())
+        expired_tx: list[dict[str, Any]] = []
+        tx_error: Exception | None = None
+        expiry_elapsed_refusal = False
+        final_expires_at: str | None = None
         try:
             with self._tx() as connection:
-                # Re-check stop_all, controller configuration, and cap atomically.
+                # Re-check stop_all, controller configuration, expiry, and cap atomically.
                 now_tx = _now()
+                now_iso = _iso(now_tx)
                 expired_tx = self._sweep_expired_seats(connection, now_tx)
                 state_tx = self._read_swarmlite_state(connection)
                 if state_tx["stopped_all"]:
-                    raise RoundtableLocked("Stop All is active. Resume All before adding agents.")
-                if state_tx["controller_enabled"] and state_tx["controller_url"] != authorized_controller_url:
-                    raise RoundtableConflict("Controller settings changed during authorization; retry adding the agent")
-                if state_tx["max_agents"] is not None:
-                    live = self._active_seat_count(connection, now_tx)
-                    if live >= state_tx["max_agents"]:
-                        raise RoundtableConflict(
-                            f"Agent cap reached ({live}/{state_tx['max_agents']}). Remove or expire an agent, or raise max_agents."
+                    tx_error = RoundtableLocked("Stop All is active. Resume All before adding agents.")
+                elif state_tx["controller_enabled"] and state_tx["controller_url"] != authorized_controller_url:
+                    tx_error = RoundtableConflict("Controller settings changed during authorization; retry adding the agent")
+                elif absolute_expires_at is not None and _parse(absolute_expires_at) <= now_tx:
+                    expiry_elapsed_refusal = True
+                    tx_error = RoundtableError("expires_at elapsed before seat creation completed")
+                else:
+                    # Relative TTL starts when the seat is created so returned seats are immediately usable.
+                    if absolute_expires_at is not None:
+                        final_expires_at = absolute_expires_at
+                    elif effective_ttl is not None:
+                        final_expires_at = _iso(now_tx + timedelta(seconds=effective_ttl))
+                    else:
+                        final_expires_at = None
+
+                    if state_tx["max_agents"] is not None:
+                        live = self._active_seat_count(connection, now_tx)
+                        if live >= state_tx["max_agents"]:
+                            tx_error = RoundtableConflict(
+                                f"Agent cap reached ({live}/{state_tx['max_agents']}). Remove or expire an agent, or raise max_agents."
+                            )
+
+                if tx_error is None:
+                    connection.execute(
+                        """
+                        INSERT INTO roundtable_seats (
+                            id, room_id, slug, display_name, key_hash, created_at,
+                            role, enabled, expires_at, tool_limit_mode, allowed_tools
                         )
-                connection.execute(
-                    """
-                    INSERT INTO roundtable_seats (
-                        id, room_id, slug, display_name, key_hash, created_at,
-                        role, enabled, expires_at, tool_limit_mode, allowed_tools
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                        """,
+                        (
+                            seat_id,
+                            room_id,
+                            slug,
+                            display_name,
+                            _hash(secret),
+                            now_iso,
+                            cleaned_role,
+                            final_expires_at,
+                            mode,
+                            json.dumps(tools),
+                        ),
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-                    """,
-                    (
-                        seat_id,
-                        room_id,
-                        slug,
-                        display_name,
-                        _hash(secret),
-                        now_iso,
-                        cleaned_role,
-                        resolved_expires_at,
-                        mode,
-                        json.dumps(tools),
-                    ),
-                )
-                self._touch_room(connection, room_id, now_iso)
+                    self._touch_room(connection, room_id, now_iso)
         except sqlite3.IntegrityError as error:
             raise RoundtableError(f"@{slug} is already in this room") from error
         self._log_expired_seats(expired_tx)
+        if tx_error is not None:
+            if expiry_elapsed_refusal:
+                self._log_event(
+                    action_name="swarmlite.spawn",
+                    decision_code="spawn-refused",
+                    message=f"Refused spawning @{slug}: expires_at elapsed before seat creation completed",
+                    allowed=False,
+                    payload={"room_id": room_id, "slug": slug, "reason": "expiry_elapsed"},
+                )
+            raise tx_error
 
         self._log_event(
             action_name="swarmlite.spawn",
@@ -1062,7 +1169,7 @@ class RoundtableStore:
                 "display_name": display_name,
                 "role": cleaned_role,
                 "requester": cleaned_requester,
-                "expires_at": resolved_expires_at,
+                "expires_at": final_expires_at,
                 "tool_limit_mode": mode,
             },
         )
@@ -1094,6 +1201,20 @@ class RoundtableStore:
         if expires_at is not _UNCHANGED and ttl_seconds is not _UNCHANGED:
             raise RoundtableError("Provide either expires_at or ttl_seconds, not both")
 
+        validated_mode: str | object = _UNCHANGED
+        if tool_limit_mode is not _UNCHANGED:
+            try:
+                validated_mode = validate_tool_limit_mode(str(tool_limit_mode))
+            except SwarmliteError as error:
+                raise RoundtableError(str(error)) from error
+
+        validated_expires_at: str | None | object = _UNCHANGED
+        if ttl_seconds is not _UNCHANGED:
+            validated_expires_at = None if ttl_seconds is None else _resolve_expiry(now=now, ttl_seconds=int(ttl_seconds))
+        elif expires_at is not _UNCHANGED:
+            validated_expires_at = None if expires_at is None else _resolve_expiry(now=now, expires_at=str(expires_at))
+
+        tx_error: Exception | None = None
         with self._tx() as connection:
             expired_sweep = self._sweep_expired_seats(connection, now)
             state_after = self._read_swarmlite_state(connection)
@@ -1102,127 +1223,108 @@ class RoundtableStore:
                 (seat_id, room_id),
             ).fetchone()
             if row is None:
-                raise RoundtableNotFound("Seat not found")
-            if row["revoked_at"] is not None:
-                raise RoundtableConflict("Revoked agent seat cannot be modified; create a new seat")
-
-            slug = row["slug"]
-            display_name = row["display_name"]
-            seat_role = row["role"] or "agent"
-            was_expired = self._is_seat_expired(row, now)
-            next_expires_at = row["expires_at"]
-            reset_expiry_log = False
-            if ttl_seconds is not _UNCHANGED:
-                next_expires_at = (
-                    None if ttl_seconds is None else _resolve_expiry(now=now, ttl_seconds=int(ttl_seconds))
-                )
-                reset_expiry_log = True
-            elif expires_at is not _UNCHANGED:
-                next_expires_at = (
-                    None if expires_at is None else _resolve_expiry(now=now, expires_at=str(expires_at))
-                )
-                reset_expiry_log = True
-
-            next_expired = bool(next_expires_at) and _parse(next_expires_at) <= now
-
-            # Enforce Stop All and agent cap atomically whenever renewing an expired seat
-            # increases the active agent count.
-            if was_expired and not next_expired:
-                if state_after["stopped_all"]:
-                    raise RoundtableLocked("Stop All is active. Resume All before renewing agents.")
-                max_agents = state_after["max_agents"]
-                if max_agents is not None:
-                    live = self._active_seat_count(connection, now)
-                    if live >= max_agents:
-                        cap_refusal = {
-                            "active_agents": live,
-                            "max_agents": max_agents,
-                            "message": (
-                                f"Agent cap reached ({live}/{max_agents}). "
-                                f"Cannot renew expired agent @{slug} without freeing capacity."
-                            ),
-                        }
-                        # Exit transaction cleanly before logging and raising 409.
-                        next_enabled = bool(row["enabled"])
-                    else:
-                        next_enabled = bool(row["enabled"])
-                else:
-                    next_enabled = bool(row["enabled"])
+                tx_error = RoundtableNotFound("Seat not found")
+            elif row["revoked_at"] is not None:
+                tx_error = RoundtableConflict("Revoked agent seat cannot be modified; create a new seat")
             else:
+                slug = row["slug"]
+                display_name = row["display_name"]
+                seat_role = row["role"] or "agent"
+                was_expired = self._is_seat_expired(row, now)
+                next_expires_at = row["expires_at"] if validated_expires_at is _UNCHANGED else validated_expires_at
+                reset_expiry_log = validated_expires_at is not _UNCHANGED
+                next_expired = bool(next_expires_at) and _parse(next_expires_at) <= now
+
+                # Enforce Stop All and agent cap atomically whenever renewing an expired seat
+                # increases the active agent count.
+                if was_expired and not next_expired:
+                    if state_after["stopped_all"]:
+                        tx_error = RoundtableLocked("Stop All is active. Resume All before renewing agents.")
+                    elif state_after["max_agents"] is not None:
+                        live = self._active_seat_count(connection, now)
+                        if live >= state_after["max_agents"]:
+                            cap_refusal = {
+                                "active_agents": live,
+                                "max_agents": state_after["max_agents"],
+                                "message": (
+                                    f"Agent cap reached ({live}/{state_after['max_agents']}). "
+                                    f"Cannot renew expired agent @{slug} without freeing capacity."
+                                ),
+                            }
+
                 next_enabled = bool(row["enabled"])
+                if tx_error is None and cap_refusal is None:
+                    if enabled is not _UNCHANGED:
+                        wanted_enabled = bool(enabled)
+                        if wanted_enabled and next_expired:
+                            tx_error = RoundtableConflict(
+                                "Agent seat has expired; extend or clear expiry before switching it on"
+                            )
+                        else:
+                            if next_enabled and not wanted_enabled:
+                                switched_off = True
+                            elif not next_enabled and wanted_enabled:
+                                switched_on = True
+                            next_enabled = wanted_enabled
 
-            if cap_refusal is None:
-                if enabled is not _UNCHANGED:
-                    wanted_enabled = bool(enabled)
-                    if wanted_enabled and next_expired:
-                        raise RoundtableConflict("Agent seat has expired; extend or clear expiry before switching it on")
-                    if next_enabled and not wanted_enabled:
-                        switched_off = True
-                    elif not next_enabled and wanted_enabled:
-                        switched_on = True
-                    next_enabled = wanted_enabled
+                if tx_error is None and cap_refusal is None:
+                    next_mode = row["tool_limit_mode"] or "off" if validated_mode is _UNCHANGED else str(validated_mode)
+                    next_tools = _parse_allowed_tools(row["allowed_tools"])
+                    if allowed_tools is not _UNCHANGED:
+                        next_tools = normalize_allowed_tools(allowed_tools if isinstance(allowed_tools, list) else [])
 
-                next_mode = row["tool_limit_mode"] or "off"
-                if tool_limit_mode is not _UNCHANGED:
-                    try:
-                        next_mode = validate_tool_limit_mode(str(tool_limit_mode))
-                    except SwarmliteError as error:
-                        raise RoundtableError(str(error)) from error
-
-                next_tools = _parse_allowed_tools(row["allowed_tools"])
-                if allowed_tools is not _UNCHANGED:
-                    next_tools = normalize_allowed_tools(allowed_tools if isinstance(allowed_tools, list) else [])
-
-                connection.execute(
-                    """
-                    UPDATE roundtable_seats
-                    SET enabled = ?,
-                        expires_at = ?,
-                        expiry_logged_at = CASE WHEN ? THEN NULL ELSE expiry_logged_at END,
-                        tool_limit_mode = ?,
-                        allowed_tools = ?
-                    WHERE id = ? AND room_id = ?
-                    """,
-                    (
-                        int(next_enabled),
-                        next_expires_at,
-                        int(reset_expiry_log),
-                        next_mode,
-                        json.dumps(next_tools),
-                        seat_id,
-                        room_id,
-                    ),
-                )
-                if switched_off:
-                    cancelled_jobs = connection.execute(
+                    connection.execute(
                         """
-                        UPDATE roundtable_jobs
-                        SET status = 'cancelled', reason = 'agent switched off', claim_hash = NULL, note = NULL, updated_at = ?
-                        WHERE seat_id = ? AND status IN ('pending', 'claimed')
+                        UPDATE roundtable_seats
+                        SET enabled = ?,
+                            expires_at = ?,
+                            expiry_logged_at = CASE WHEN ? THEN NULL ELSE expiry_logged_at END,
+                            tool_limit_mode = ?,
+                            allowed_tools = ?
+                        WHERE id = ? AND room_id = ?
                         """,
-                        (now_iso, seat_id),
-                    ).rowcount
-                    self._insert_message(
-                        connection,
-                        room_id,
-                        "system",
-                        None,
-                        "Roundtable",
-                        f"@{slug} was switched off. Cancelled {cancelled_jobs} open job(s).",
-                        None,
+                        (
+                            int(next_enabled),
+                            next_expires_at,
+                            int(reset_expiry_log),
+                            next_mode,
+                            json.dumps(next_tools),
+                            seat_id,
+                            room_id,
+                        ),
                     )
-                elif switched_on:
-                    self._insert_message(
-                        connection,
-                        room_id,
-                        "system",
-                        None,
-                        "Roundtable",
-                        f"@{slug} was switched back on.",
-                        None,
-                    )
+                    if switched_off:
+                        cancelled_jobs = connection.execute(
+                            """
+                            UPDATE roundtable_jobs
+                            SET status = 'cancelled', reason = 'agent switched off', claim_hash = NULL, note = NULL, updated_at = ?
+                            WHERE seat_id = ? AND status IN ('pending', 'claimed')
+                            """,
+                            (now_iso, seat_id),
+                        ).rowcount
+                        self._insert_message(
+                            connection,
+                            room_id,
+                            "system",
+                            None,
+                            "Roundtable",
+                            f"@{slug} was switched off. Cancelled {cancelled_jobs} open job(s).",
+                            None,
+                        )
+                    elif switched_on:
+                        self._insert_message(
+                            connection,
+                            room_id,
+                            "system",
+                            None,
+                            "Roundtable",
+                            f"@{slug} was switched back on.",
+                            None,
+                        )
 
         self._log_expired_seats(expired_sweep)
+        if tx_error is not None:
+            raise tx_error
         if cap_refusal is not None:
             self._log_event(
                 action_name="swarmlite.spawn",
@@ -1275,6 +1377,7 @@ class RoundtableStore:
     def rotate_seat_key(self, room_id: str, seat_id: str) -> dict[str, Any]:
         secret = secrets.token_urlsafe(32)
         now = _now()
+        rotate_error: Exception | None = None
         with self._tx() as connection:
             expired = self._sweep_expired_seats(connection, now)
             row = connection.execute(
@@ -1282,17 +1385,19 @@ class RoundtableStore:
                 (seat_id, room_id),
             ).fetchone()
             if row is None:
-                raise RoundtableNotFound("Seat not found")
-            if row["revoked_at"] is not None:
-                raise RoundtableConflict("Revoked agent seat cannot rotate its key")
-            if self._is_seat_expired(row, now):
-                self._log_expired_seats(expired)
-                raise RoundtableConflict("Agent seat has expired; extend expiry before rotating its key")
-            connection.execute(
-                "UPDATE roundtable_seats SET key_hash = ? WHERE id = ? AND room_id = ?",
-                (_hash(secret), seat_id, room_id),
-            )
+                rotate_error = RoundtableNotFound("Seat not found")
+            elif row["revoked_at"] is not None:
+                rotate_error = RoundtableConflict("Revoked agent seat cannot rotate its key")
+            elif self._is_seat_expired(row, now):
+                rotate_error = RoundtableConflict("Agent seat has expired; extend expiry before rotating its key")
+            else:
+                connection.execute(
+                    "UPDATE roundtable_seats SET key_hash = ? WHERE id = ? AND room_id = ?",
+                    (_hash(secret), seat_id, room_id),
+                )
         self._log_expired_seats(expired)
+        if rotate_error is not None:
+            raise rotate_error
         return {**self.get_seat(room_id, seat_id), "key": f"{SEAT_KEY_PREFIX}{seat_id}_{secret}"}
 
     def delete_seat(self, room_id: str, seat_id: str) -> None:
@@ -1370,6 +1475,29 @@ class RoundtableStore:
         if not seat_id or not secret:
             return None
         now = _now()
+        if allow_inactive:
+            with self._read() as connection:
+                row = connection.execute(
+                    """
+                    SELECT s.*, r.name AS room_name FROM roundtable_seats s
+                    JOIN roundtable_rooms r ON r.id = s.room_id WHERE s.id = ?
+                    """,
+                    (seat_id,),
+                ).fetchone()
+            if row is None or not hmac.compare_digest(row["key_hash"], _hash(secret)):
+                return None
+            seat = dict(row)
+            seat.pop("key_hash")
+            seat["enabled"] = bool(seat["enabled"])
+            seat["expired"] = self._is_seat_expired(seat, now)
+            seat["revoked"] = seat["revoked_at"] is not None
+            seat["tool_limit_mode"] = seat["tool_limit_mode"] or "off"
+            seat["allowed_tools"] = _parse_allowed_tools(seat["allowed_tools"])
+            return seat
+
+        expired_sweep: list[dict[str, Any]] = []
+        auth_error: Exception | None = None
+        seat_result: dict[str, Any] | None = None
         with self._tx() as connection:
             expired_sweep = self._sweep_expired_seats(connection, now)
             state = self._read_swarmlite_state(connection)
@@ -1380,36 +1508,171 @@ class RoundtableStore:
                 """,
                 (seat_id,),
             ).fetchone()
-            if row is None or not hmac.compare_digest(row["key_hash"], _hash(secret)):
-                self._log_expired_seats(expired_sweep)
-                return None
-            seat = dict(row)
-            seat.pop("key_hash")
-            seat["enabled"] = bool(seat["enabled"])
-            seat["expired"] = self._is_seat_expired(seat, now)
-            seat["revoked"] = seat["revoked_at"] is not None
-            seat["tool_limit_mode"] = seat["tool_limit_mode"] or "off"
-            seat["allowed_tools"] = _parse_allowed_tools(seat["allowed_tools"])
+            if row is not None and hmac.compare_digest(row["key_hash"], _hash(secret)):
+                seat = dict(row)
+                seat.pop("key_hash")
+                seat["enabled"] = bool(seat["enabled"])
+                seat["expired"] = self._is_seat_expired(seat, now)
+                seat["revoked"] = seat["revoked_at"] is not None
+                seat["tool_limit_mode"] = seat["tool_limit_mode"] or "off"
+                seat["allowed_tools"] = _parse_allowed_tools(seat["allowed_tools"])
 
-            if not allow_inactive:
                 if state["stopped_all"]:
-                    self._log_expired_seats(expired_sweep)
-                    raise RoundtableLocked("Stop All is active. Agents are stopped until Resume All.")
-                if seat["revoked"]:
-                    self._log_expired_seats(expired_sweep)
-                    raise RoundtableForbidden("Agent seat has been revoked")
-                if seat["expired"]:
-                    self._log_expired_seats(expired_sweep)
-                    raise RoundtableForbidden("Agent seat has expired")
-                if not seat["enabled"]:
-                    self._log_expired_seats(expired_sweep)
-                    raise RoundtableForbidden("Agent seat is switched off")
-                connection.execute(
-                    "UPDATE roundtable_seats SET last_seen_at = ? WHERE id = ?",
-                    (_iso(now), seat_id),
-                )
+                    auth_error = RoundtableLocked("Stop All is active. Agents are stopped until Resume All.")
+                elif seat["revoked"]:
+                    auth_error = RoundtableForbidden("Agent seat has been revoked")
+                elif seat["expired"]:
+                    auth_error = RoundtableForbidden("Agent seat has expired")
+                elif not seat["enabled"]:
+                    auth_error = RoundtableForbidden("Agent seat is switched off")
+                else:
+                    connection.execute(
+                        "UPDATE roundtable_seats SET last_seen_at = ? WHERE id = ?",
+                        (_iso(now), seat_id),
+                    )
+                    seat_result = seat
+        # Always commit expiry updates and release the SQLite write lock before logging/notifying.
         self._log_expired_seats(expired_sweep)
-        return seat
+        if auth_error is not None:
+            raise auth_error
+        return seat_result
+
+    def _evaluate_seat_tool_in_tx(
+        self,
+        *,
+        state: dict[str, Any],
+        row: sqlite3.Row | None,
+        now: datetime,
+        tool_name: str,
+        arguments_summary: str | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, Exception | None]:
+        """Evaluate lifecycle guards and tool policy inside an active transaction."""
+        if row is None:
+            return None, None, RoundtableNotFound("Seat not found")
+
+        slug = row["slug"]
+        base_payload: dict[str, Any] = {
+            "room_id": row["room_id"],
+            "seat_id": row["id"],
+            "slug": slug,
+            "tool_name": tool_name,
+        }
+        if arguments_summary:
+            base_payload["arguments_summary"] = str(arguments_summary)[:200]
+
+        if state["stopped_all"]:
+            return (
+                None,
+                {
+                    "action_name": "swarmlite.tool_check",
+                    "decision_code": "tool-blocked",
+                    "message": f"Blocked tool '{tool_name}' for @{slug}: Stop All is active",
+                    "allowed": False,
+                    "payload": {**base_payload, "reason": "stop_all"},
+                },
+                RoundtableLocked("Stop All is active. Tool use is blocked until Resume All."),
+            )
+
+        if row["revoked_at"] is not None:
+            return (
+                None,
+                {
+                    "action_name": "swarmlite.tool_check",
+                    "decision_code": "tool-blocked",
+                    "message": f"Blocked tool '{tool_name}' for @{slug}: seat is revoked",
+                    "allowed": False,
+                    "payload": {**base_payload, "reason": "revoked"},
+                },
+                RoundtableForbidden("Agent seat has been revoked"),
+            )
+
+        if self._is_seat_expired(row, now):
+            return (
+                None,
+                {
+                    "action_name": "swarmlite.tool_check",
+                    "decision_code": "tool-blocked",
+                    "message": f"Blocked tool '{tool_name}' for @{slug}: seat has expired",
+                    "allowed": False,
+                    "payload": {**base_payload, "reason": "expired"},
+                },
+                RoundtableForbidden("Agent seat has expired"),
+            )
+
+        if not bool(row["enabled"]):
+            return (
+                None,
+                {
+                    "action_name": "swarmlite.tool_check",
+                    "decision_code": "tool-blocked",
+                    "message": f"Blocked tool '{tool_name}' for @{slug}: seat is switched off",
+                    "allowed": False,
+                    "payload": {**base_payload, "reason": "switched_off"},
+                },
+                RoundtableForbidden("Agent seat is switched off"),
+            )
+
+        mode = row["tool_limit_mode"] or "off"
+        allowed_tools = _parse_allowed_tools(row["allowed_tools"])
+
+        if mode == "off":
+            return (
+                {
+                    "allowed": True,
+                    "mode": "off",
+                    "decision": "skipped",
+                    "logged": False,
+                    "tool_name": tool_name,
+                },
+                None,
+                None,
+            )
+
+        is_permitted = "*" in allowed_tools or tool_name in allowed_tools
+        if is_permitted:
+            return (
+                {
+                    "allowed": True,
+                    "mode": mode,
+                    "decision": "allowed",
+                    "logged": False,
+                    "tool_name": tool_name,
+                },
+                None,
+                None,
+            )
+
+        if mode == "observe":
+            return (
+                {
+                    "allowed": True,
+                    "mode": "observe",
+                    "decision": "observed",
+                    "logged": True,
+                    "tool_name": tool_name,
+                    "reason": f"Tool '{tool_name}' is outside allowed_tools for @{slug} (observe mode)",
+                },
+                {
+                    "action_name": "swarmlite.tool_check",
+                    "decision_code": "tool-observed",
+                    "message": f"Observed disallowed tool '{tool_name}' for @{slug} (observe mode; allowed to run)",
+                    "allowed": True,
+                    "payload": {**base_payload, "mode": "observe", "allowed_tools": allowed_tools},
+                },
+                None,
+            )
+
+        return (
+            None,
+            {
+                "action_name": "swarmlite.tool_check",
+                "decision_code": "tool-blocked",
+                "message": f"Blocked tool '{tool_name}' for @{slug} (enforce mode)",
+                "allowed": False,
+                "payload": {**base_payload, "mode": "enforce", "allowed_tools": allowed_tools},
+            },
+            RoundtableForbidden(f"Tool '{tool_name}' is blocked by per-agent tool limit for @{slug}"),
+        )
 
     def check_seat_tool(
         self,
@@ -1427,109 +1690,107 @@ class RoundtableStore:
                 "SELECT * FROM roundtable_seats WHERE id = ?",
                 (seat["id"],),
             ).fetchone()
+            result, audit_event, error = self._evaluate_seat_tool_in_tx(
+                state=state,
+                row=row,
+                now=now,
+                tool_name=tool_name,
+                arguments_summary=arguments_summary,
+            )
         self._log_expired_seats(expired_sweep)
+        if audit_event is not None:
+            self._log_event(**audit_event)
+        if error is not None:
+            raise error
+        assert result is not None
+        return result
 
-        if row is None:
-            raise RoundtableNotFound("Seat not found")
-
-        slug = row["slug"]
-        base_payload = {
-            "room_id": row["room_id"],
-            "seat_id": row["id"],
-            "slug": slug,
-            "tool_name": tool_name,
-        }
-        if arguments_summary:
-            base_payload["arguments_summary"] = str(arguments_summary)[:200]
-
-        if state["stopped_all"]:
-            self._log_event(
-                action_name="swarmlite.tool_check",
-                decision_code="tool-blocked",
-                message=f"Blocked tool '{tool_name}' for @{slug}: Stop All is active",
-                allowed=False,
-                payload={**base_payload, "reason": "stop_all"},
+    def seat_list_messages(self, seat_id: str, after: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        """Atomically verify seat lifecycle + roundtable_read policy and read room messages."""
+        limit = max(1, min(limit, 200))
+        now = _now()
+        messages: list[dict[str, Any]] = []
+        with self._tx() as connection:
+            expired_sweep = self._sweep_expired_seats(connection, now)
+            state = self._read_swarmlite_state(connection)
+            row = connection.execute("SELECT * FROM roundtable_seats WHERE id = ?", (seat_id,)).fetchone()
+            _, audit_event, error = self._evaluate_seat_tool_in_tx(
+                state=state,
+                row=row,
+                now=now,
+                tool_name="roundtable_read",
             )
-            raise RoundtableLocked("Stop All is active. Tool use is blocked until Resume All.")
+            if error is None and row is not None:
+                connection.execute(
+                    "UPDATE roundtable_seats SET last_seen_at = ? WHERE id = ?",
+                    (_iso(now), seat_id),
+                )
+                if after > 0:
+                    msg_rows = connection.execute(
+                        "SELECT * FROM roundtable_messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                        (row["room_id"], after, limit),
+                    ).fetchall()
+                else:
+                    msg_rows = connection.execute(
+                        """
+                        SELECT * FROM (
+                            SELECT * FROM roundtable_messages WHERE room_id = ? ORDER BY seq DESC LIMIT ?
+                        ) ORDER BY seq ASC
+                        """,
+                        (row["room_id"], limit),
+                    ).fetchall()
+                messages = [dict(item) for item in msg_rows]
+        self._log_expired_seats(expired_sweep)
+        if audit_event is not None:
+            self._log_event(**audit_event)
+        if error is not None:
+            raise error
+        return messages
 
-        if row["revoked_at"] is not None:
-            self._log_event(
-                action_name="swarmlite.tool_check",
-                decision_code="tool-blocked",
-                message=f"Blocked tool '{tool_name}' for @{slug}: seat is revoked",
-                allowed=False,
-                payload={**base_payload, "reason": "revoked"},
+    def seat_post_message(self, seat_id: str, content: str, reply_to_id: str | None) -> dict[str, Any]:
+        """Atomically verify seat lifecycle + roundtable_post policy and post a message."""
+        content = _text(content, "content", MAX_MESSAGE_CHARS)
+        now = _now()
+        created: dict[str, Any] | None = None
+        with self._tx() as connection:
+            expired_sweep = self._sweep_expired_seats(connection, now)
+            state = self._read_swarmlite_state(connection)
+            row = connection.execute("SELECT * FROM roundtable_seats WHERE id = ?", (seat_id,)).fetchone()
+            _, audit_event, error = self._evaluate_seat_tool_in_tx(
+                state=state,
+                row=row,
+                now=now,
+                tool_name="roundtable_post",
             )
-            raise RoundtableForbidden("Agent seat has been revoked")
-
-        if self._is_seat_expired(row, now):
-            self._log_event(
-                action_name="swarmlite.tool_check",
-                decision_code="tool-blocked",
-                message=f"Blocked tool '{tool_name}' for @{slug}: seat has expired",
-                allowed=False,
-                payload={**base_payload, "reason": "expired"},
-            )
-            raise RoundtableForbidden("Agent seat has expired")
-
-        if not bool(row["enabled"]):
-            self._log_event(
-                action_name="swarmlite.tool_check",
-                decision_code="tool-blocked",
-                message=f"Blocked tool '{tool_name}' for @{slug}: seat is switched off",
-                allowed=False,
-                payload={**base_payload, "reason": "switched_off"},
-            )
-            raise RoundtableForbidden("Agent seat is switched off")
-
-        mode = row["tool_limit_mode"] or "off"
-        allowed_tools = _parse_allowed_tools(row["allowed_tools"])
-
-        if mode == "off":
-            return {
-                "allowed": True,
-                "mode": "off",
-                "decision": "skipped",
-                "logged": False,
-                "tool_name": tool_name,
-            }
-
-        is_permitted = "*" in allowed_tools or tool_name in allowed_tools
-        if is_permitted:
-            return {
-                "allowed": True,
-                "mode": mode,
-                "decision": "allowed",
-                "logged": False,
-                "tool_name": tool_name,
-            }
-
-        if mode == "observe":
-            self._log_event(
-                action_name="swarmlite.tool_check",
-                decision_code="tool-observed",
-                message=f"Observed disallowed tool '{tool_name}' for @{slug} (observe mode; allowed to run)",
-                allowed=True,
-                payload={**base_payload, "mode": "observe", "allowed_tools": allowed_tools},
-            )
-            return {
-                "allowed": True,
-                "mode": "observe",
-                "decision": "observed",
-                "logged": True,
-                "tool_name": tool_name,
-                "reason": f"Tool '{tool_name}' is outside allowed_tools for @{slug} (observe mode)",
-            }
-
-        # mode == "enforce"
-        self._log_event(
-            action_name="swarmlite.tool_check",
-            decision_code="tool-blocked",
-            message=f"Blocked tool '{tool_name}' for @{slug} (enforce mode)",
-            allowed=False,
-            payload={**base_payload, "mode": "enforce", "allowed_tools": allowed_tools},
-        )
-        raise RoundtableForbidden(f"Tool '{tool_name}' is blocked by per-agent tool limit for @{slug}")
+            if error is None and row is not None:
+                if reply_to_id:
+                    reply_row = connection.execute(
+                        "SELECT 1 FROM roundtable_messages WHERE id = ? AND room_id = ?",
+                        (reply_to_id, row["room_id"]),
+                    ).fetchone()
+                    if reply_row is None:
+                        error = RoundtableError("reply_to_id is not a message in this room")
+                if error is None:
+                    connection.execute(
+                        "UPDATE roundtable_seats SET last_seen_at = ? WHERE id = ?",
+                        (_iso(now), seat_id),
+                    )
+                    created = self._insert_message(
+                        connection,
+                        row["room_id"],
+                        "agent",
+                        row["id"],
+                        row["display_name"],
+                        content,
+                        reply_to_id,
+                    )
+        self._log_expired_seats(expired_sweep)
+        if audit_event is not None:
+            self._log_event(**audit_event)
+        if error is not None:
+            raise error
+        assert created is not None
+        return created
 
     # -- messages -----------------------------------------------------------
 
@@ -1559,34 +1820,40 @@ class RoundtableStore:
         command = content.lower()
         now = _now()
         expired_sweep: list[dict[str, Any]] = []
+        tx_error: Exception | None = None
+        message: dict[str, Any] | None = None
         with self._tx() as connection:
             expired_sweep = self._sweep_expired_seats(connection, now)
             state = self._read_swarmlite_state(connection)
             room = connection.execute("SELECT * FROM roundtable_rooms WHERE id = ?", (room_id,)).fetchone()
             if room is None:
-                raise RoundtableNotFound("Room not found")
-            message = self._insert_message(connection, room_id, "owner", None, sender_name[:60], content, None)
-            notices: list[str] = []
-            if command == "/pause":
-                cancelled = self._set_paused(connection, room_id, True)
-                notices.append(f"Room paused. Agents get no new work. Cancelled {cancelled} open job(s). Post /resume to continue.")
-            elif command == "/resume":
-                if state["stopped_all"]:
-                    notices.append("Stop All is active. Use Resume All to restore operation.")
-                else:
-                    self._set_paused(connection, room_id, False)
-                    notices.append("Room resumed. @mentions wake agents again.")
-            elif state["stopped_all"]:
-                if MENTION.search(content):
-                    notices.append("Stop All is active, so no agent was woken. Use Resume All first.")
-            elif room["paused"]:
-                if MENTION.search(content):
-                    notices.append("Room is paused, so no agent was woken. Post /resume first.")
+                tx_error = RoundtableNotFound("Room not found")
             else:
-                notices.extend(self._create_jobs(connection, room_id, message, now))
-            for notice in notices:
-                self._insert_message(connection, room_id, "system", None, "Roundtable", notice, message["id"])
+                message = self._insert_message(connection, room_id, "owner", None, sender_name[:60], content, None)
+                notices: list[str] = []
+                if command == "/pause":
+                    cancelled = self._set_paused(connection, room_id, True)
+                    notices.append(f"Room paused. Agents get no new work. Cancelled {cancelled} open job(s). Post /resume to continue.")
+                elif command == "/resume":
+                    if state["stopped_all"]:
+                        notices.append("Stop All is active. Use Resume All to restore operation.")
+                    else:
+                        self._set_paused(connection, room_id, False)
+                        notices.append("Room resumed. @mentions wake agents again.")
+                elif state["stopped_all"]:
+                    if MENTION.search(content):
+                        notices.append("Stop All is active, so no agent was woken. Use Resume All first.")
+                elif room["paused"]:
+                    if MENTION.search(content):
+                        notices.append("Room is paused, so no agent was woken. Post /resume first.")
+                else:
+                    notices.extend(self._create_jobs(connection, room_id, message, now))
+                for notice in notices:
+                    self._insert_message(connection, room_id, "system", None, "Roundtable", notice, message["id"])
         self._log_expired_seats(expired_sweep)
+        if tx_error is not None:
+            raise tx_error
+        assert message is not None
         return message
 
     def post_seat_message(self, seat: dict[str, Any], content: str, reply_to_id: str | None) -> dict[str, Any]:
@@ -1738,61 +2005,71 @@ class RoundtableStore:
     def claim_next(self, seat: dict[str, Any]) -> dict[str, Any] | None:
         token = secrets.token_urlsafe(24)
         now = _now()
+        expired_sweep: list[dict[str, Any]] = []
+        pre_error: Exception | None = None
+        pending_job_id: str | None = None
+        trigger_id: str | None = None
+        seat_role = "agent"
+        requester_name = "owner"
+        requester_kind = "owner"
+        state: dict[str, Any] = {}
         with self._tx() as connection:
             expired_sweep = self._sweep_expired_seats(connection, now)
             state = self._read_swarmlite_state(connection)
             if state["stopped_all"]:
-                self._log_expired_seats(expired_sweep)
-                raise RoundtableLocked("Stop All is active. Agents are stopped until Resume All.")
-            seat_row = connection.execute(
-                "SELECT * FROM roundtable_seats WHERE id = ?",
-                (seat["id"],),
-            ).fetchone()
-            if seat_row is None:
-                self._log_expired_seats(expired_sweep)
-                return None
-            if seat_row["revoked_at"] is not None:
-                self._log_expired_seats(expired_sweep)
-                raise RoundtableForbidden("Agent seat has been revoked")
-            if self._is_seat_expired(seat_row, now):
-                self._log_expired_seats(expired_sweep)
-                raise RoundtableForbidden("Agent seat has expired")
-            if not bool(seat_row["enabled"]):
-                self._log_expired_seats(expired_sweep)
-                raise RoundtableForbidden("Agent seat is switched off")
-
-            self._expire_leases(connection, seat["id"])
-            room = connection.execute(
-                "SELECT * FROM roundtable_rooms WHERE id = ?", (seat["room_id"],)
-            ).fetchone()
-            if room is None or room["paused"]:
-                self._log_expired_seats(expired_sweep)
-                return None
-            row = connection.execute(
-                """
-                SELECT * FROM roundtable_jobs WHERE seat_id = ? AND status = 'pending'
-                ORDER BY created_at ASC, rowid ASC LIMIT 1
-                """,
-                (seat["id"],),
-            ).fetchone()
-            if row is None:
-                self._log_expired_seats(expired_sweep)
-                return None
-            pending_job_id = row["id"]
-            trigger_id = row["trigger_message_id"]
-            trigger_row = connection.execute(
-                "SELECT sender_name, sender_kind FROM roundtable_messages WHERE id = ?",
-                (trigger_id,),
-            ).fetchone()
-            seat_role = seat_row["role"] or "agent"
-            requester_name = (trigger_row["sender_name"] if trigger_row else "owner") or "owner"
-            requester_kind = (trigger_row["sender_kind"] if trigger_row else "owner") or "owner"
+                pre_error = RoundtableLocked("Stop All is active. Agents are stopped until Resume All.")
+            else:
+                seat_row = connection.execute(
+                    "SELECT * FROM roundtable_seats WHERE id = ?",
+                    (seat["id"],),
+                ).fetchone()
+                if seat_row is None:
+                    pre_error = None
+                elif seat_row["revoked_at"] is not None:
+                    pre_error = RoundtableForbidden("Agent seat has been revoked")
+                elif self._is_seat_expired(seat_row, now):
+                    pre_error = RoundtableForbidden("Agent seat has expired")
+                elif not bool(seat_row["enabled"]):
+                    pre_error = RoundtableForbidden("Agent seat is switched off")
+                else:
+                    connection.execute(
+                        "UPDATE roundtable_seats SET last_seen_at = ? WHERE id = ?",
+                        (_iso(now), seat["id"]),
+                    )
+                    self._expire_leases(connection, seat["id"])
+                    room = connection.execute(
+                        "SELECT * FROM roundtable_rooms WHERE id = ?", (seat["room_id"],)
+                    ).fetchone()
+                    if room is not None and not room["paused"]:
+                        row = connection.execute(
+                            """
+                            SELECT * FROM roundtable_jobs WHERE seat_id = ? AND status = 'pending'
+                            ORDER BY created_at ASC, rowid ASC LIMIT 1
+                            """,
+                            (seat["id"],),
+                        ).fetchone()
+                        if row is not None:
+                            pending_job_id = row["id"]
+                            trigger_id = row["trigger_message_id"]
+                            trigger_row = connection.execute(
+                                "SELECT sender_name, sender_kind FROM roundtable_messages WHERE id = ?",
+                                (trigger_id,),
+                            ).fetchone()
+                            seat_role = seat_row["role"] or "agent"
+                            requester_name = (trigger_row["sender_name"] if trigger_row else "owner") or "owner"
+                            requester_kind = (trigger_row["sender_kind"] if trigger_row else "owner") or "owner"
+        # Commit expiry sweep and release SQLite write lock before logging/notifying or raising.
         self._log_expired_seats(expired_sweep)
+        if pre_error is not None:
+            raise pre_error
+        if pending_job_id is None or trigger_id is None:
+            return None
 
         # Optional local-only controller check before starting an agent job.
         authorized_controller_url: str | None = None
         if state["controller_enabled"]:
-            if not state["controller_url"]:
+            consulted_url = state["controller_url"]
+            if not consulted_url:
                 self._cancel_pending_job(
                     pending_job_id,
                     seat["room_id"],
@@ -1809,7 +2086,7 @@ class RoundtableStore:
                 )
                 return None
             try:
-                hook = LocalControllerHook(state["controller_url"], state["controller_timeout_ms"])
+                hook = LocalControllerHook(consulted_url, state["controller_timeout_ms"])
                 decision = hook.authorize_start(
                     {
                         "event": "job_start",
@@ -1826,12 +2103,25 @@ class RoundtableStore:
             except SwarmliteError as error:
                 decision = {"allowed": False, "reachable": False, "revoke": False, "stop_all": False, "reason": str(error)}
             if not decision["allowed"]:
-                if decision.get("stop_all"):
-                    self.stop_all(reason=decision["reason"], source="controller", requester="controller")
-                    raise RoundtableLocked(f"Controller activated Stop All: {decision['reason']}")
-                if decision.get("revoke"):
-                    self.revoke_seat(seat_id=seat["id"], reason=decision["reason"])
-                    raise RoundtableForbidden(f"Agent seat revoked by controller: {decision['reason']}")
+                if decision.get("stop_all") is True:
+                    stop_res = self.stop_all(
+                        reason=decision["reason"],
+                        source="controller",
+                        requester="controller",
+                        expected_controller_url=consulted_url,
+                    )
+                    if stop_res.get("applied", True):
+                        raise RoundtableLocked(f"Controller activated Stop All: {decision['reason']}")
+                    return None
+                if decision.get("revoke") is True:
+                    revoke_res = self.revoke_seat(
+                        seat_id=seat["id"],
+                        reason=decision["reason"],
+                        expected_controller_url=consulted_url,
+                    )
+                    if revoke_res.get("applied", True):
+                        raise RoundtableForbidden(f"Agent seat revoked by controller: {decision['reason']}")
+                    return None
                 code = "controller-denied" if decision["reachable"] else "controller-unreachable"
                 self._cancel_pending_job(
                     pending_job_id,
@@ -1856,7 +2146,7 @@ class RoundtableStore:
                     },
                 )
                 return None
-            authorized_controller_url = state["controller_url"]
+            authorized_controller_url = consulted_url
 
         now = _now()
         lease = _iso(now + timedelta(seconds=LEASE_SECONDS))
@@ -1979,65 +2269,125 @@ class RoundtableStore:
             raise JobConflict("This claim is no longer valid", row["status"])
         return row
 
+    def _check_seat_active_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        seat_id: str,
+        now: datetime,
+    ) -> Exception | None:
+        state = self._read_swarmlite_state(connection)
+        if state["stopped_all"]:
+            return RoundtableLocked("Stop All is active. Agents are stopped until Resume All.")
+        row = connection.execute("SELECT * FROM roundtable_seats WHERE id = ?", (seat_id,)).fetchone()
+        if row is None:
+            return RoundtableNotFound("Seat not found")
+        if row["revoked_at"] is not None:
+            return RoundtableForbidden("Agent seat has been revoked")
+        if self._is_seat_expired(row, now):
+            return RoundtableForbidden("Agent seat has expired")
+        if not bool(row["enabled"]):
+            return RoundtableForbidden("Agent seat is switched off")
+        return None
+
     def heartbeat(self, seat: dict[str, Any], job_id: str, token: str, note: str | None) -> dict[str, Any]:
         now = _now()
+        lease = _iso(now + timedelta(seconds=LEASE_SECONDS))
+        op_error: Exception | None = None
         with self._tx() as connection:
-            self._claimed_job(connection, seat, job_id, token)
-            lease = _iso(now + timedelta(seconds=LEASE_SECONDS))
-            connection.execute(
-                "UPDATE roundtable_jobs SET lease_expires_at = ?, note = ?, updated_at = ? WHERE id = ?",
-                (lease, (note or "working")[:120], _iso(now), job_id),
-            )
+            expired_sweep = self._sweep_expired_seats(connection, now)
+            op_error = self._check_seat_active_in_tx(connection, seat["id"], now)
+            if op_error is None:
+                try:
+                    self._claimed_job(connection, seat, job_id, token)
+                except (RoundtableNotFound, JobConflict) as error:
+                    op_error = error
+                else:
+                    connection.execute(
+                        "UPDATE roundtable_jobs SET lease_expires_at = ?, note = ?, updated_at = ? WHERE id = ?",
+                        (lease, (note or "working")[:120], _iso(now), job_id),
+                    )
+        self._log_expired_seats(expired_sweep)
+        if op_error is not None:
+            raise op_error
         return {"id": job_id, "status": "claimed", "lease_expires_at": lease}
 
     def complete(self, seat: dict[str, Any], job_id: str, token: str, content: str) -> dict[str, Any]:
         """Post exactly one reply and mark the job done, in one transaction.
         Repeating the call with the same claim returns the same reply."""
         content = _text(content, "content", MAX_MESSAGE_CHARS)
+        now = _now()
+        op_error: Exception | None = None
+        result: dict[str, Any] | None = None
         with self._tx() as connection:
-            row = connection.execute(
-                "SELECT * FROM roundtable_jobs WHERE id = ? AND seat_id = ?", (job_id, seat["id"])
-            ).fetchone()
-            if (
-                row is not None
-                and row["status"] == "done"
-                and row["claim_hash"]
-                and hmac.compare_digest(row["claim_hash"], _hash(token or ""))
-            ):
-                reply = connection.execute(
-                    "SELECT * FROM roundtable_messages WHERE id = ?", (row["reply_message_id"],)
+            expired_sweep = self._sweep_expired_seats(connection, now)
+            op_error = self._check_seat_active_in_tx(connection, seat["id"], now)
+            if op_error is None:
+                row = connection.execute(
+                    "SELECT * FROM roundtable_jobs WHERE id = ? AND seat_id = ?", (job_id, seat["id"])
                 ).fetchone()
-                return {"job": {"id": job_id, "status": "done"}, "message": dict(reply)}
-            row = self._claimed_job(connection, seat, job_id, token)
-            message = self._insert_message(
-                connection, row["room_id"], "agent", seat["id"], seat["display_name"], content, row["trigger_message_id"]
-            )
-            connection.execute(
-                "UPDATE roundtable_jobs SET status = 'done', reply_message_id = ?, note = NULL, updated_at = ? WHERE id = ?",
-                (message["id"], _iso(_now()), job_id),
-            )
-        return {"job": {"id": job_id, "status": "done"}, "message": message}
+                if (
+                    row is not None
+                    and row["status"] == "done"
+                    and row["claim_hash"]
+                    and hmac.compare_digest(row["claim_hash"], _hash(token or ""))
+                ):
+                    reply = connection.execute(
+                        "SELECT * FROM roundtable_messages WHERE id = ?", (row["reply_message_id"],)
+                    ).fetchone()
+                    result = {"job": {"id": job_id, "status": "done"}, "message": dict(reply)}
+                else:
+                    try:
+                        row = self._claimed_job(connection, seat, job_id, token)
+                    except (RoundtableNotFound, JobConflict) as error:
+                        op_error = error
+                    else:
+                        message = self._insert_message(
+                            connection, row["room_id"], "agent", seat["id"], seat["display_name"], content, row["trigger_message_id"]
+                        )
+                        connection.execute(
+                            "UPDATE roundtable_jobs SET status = 'done', reply_message_id = ?, note = NULL, updated_at = ? WHERE id = ?",
+                            (message["id"], _iso(_now()), job_id),
+                        )
+                        result = {"job": {"id": job_id, "status": "done"}, "message": message}
+        self._log_expired_seats(expired_sweep)
+        if op_error is not None:
+            raise op_error
+        assert result is not None
+        return result
 
     def fail(self, seat: dict[str, Any], job_id: str, token: str, error: str, retry: bool) -> dict[str, Any]:
+        now = _now()
+        op_error: Exception | None = None
+        new_status = "failed"
         with self._tx() as connection:
-            row = self._claimed_job(connection, seat, job_id, token)
-            again = retry and row["attempts"] < MAX_ATTEMPTS
-            new_status = "pending" if again else "failed"
-            connection.execute(
-                """
-                UPDATE roundtable_jobs SET status = ?, reason = ?, claim_hash = NULL, note = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (new_status, (error or "failed")[:200], _iso(_now()), job_id),
-            )
-            if not again:
-                self._insert_message(
-                    connection,
-                    row["room_id"],
-                    "system",
-                    None,
-                    "Roundtable",
-                    f"{seat['display_name']} could not answer ({(error or 'failed')[:120]}).",
-                    row["trigger_message_id"],
-                )
+            expired_sweep = self._sweep_expired_seats(connection, now)
+            op_error = self._check_seat_active_in_tx(connection, seat["id"], now)
+            if op_error is None:
+                try:
+                    row = self._claimed_job(connection, seat, job_id, token)
+                except (RoundtableNotFound, JobConflict) as err:
+                    op_error = err
+                else:
+                    again = retry and row["attempts"] < MAX_ATTEMPTS
+                    new_status = "pending" if again else "failed"
+                    connection.execute(
+                        """
+                        UPDATE roundtable_jobs SET status = ?, reason = ?, claim_hash = NULL, note = NULL, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_status, (error or "failed")[:200], _iso(_now()), job_id),
+                    )
+                    if not again:
+                        self._insert_message(
+                            connection,
+                            row["room_id"],
+                            "system",
+                            None,
+                            "Roundtable",
+                            f"{seat['display_name']} could not answer ({(error or 'failed')[:120]}).",
+                            row["trigger_message_id"],
+                        )
+        self._log_expired_seats(expired_sweep)
+        if op_error is not None:
+            raise op_error
         return {"id": job_id, "status": new_status}

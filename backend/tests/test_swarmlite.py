@@ -83,13 +83,14 @@ class LocalControllerStub:
     """In-process loopback HTTP test controller for verifying S8."""
 
     def __init__(self) -> None:
-        self.allow = True
-        self.revoke = False
-        self.stop_all = False
+        self.allow: Any = True
+        self.revoke: Any = False
+        self.stop_all: Any = False
         self.redirect_to: str | None = None
         self.reason = "ok"
         self.delay_seconds = 0.0
         self.on_authorize: Any = None
+        self.on_stop: Any = None
         self.authorize_requests: list[dict[str, Any]] = []
         self.stop_notifications: list[dict[str, Any]] = []
         self._server: ThreadingHTTPServer | None = None
@@ -133,6 +134,8 @@ class LocalControllerStub:
                     return
                 if self.path == "/stop":
                     controller.stop_notifications.append(payload)
+                    if callable(controller.on_stop):
+                        controller.on_stop(payload)
                     encoded = json.dumps({"ack": True}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -956,5 +959,345 @@ def test_fix7_controller_contract_requester_role_per_agent_stop_and_controller_s
         )
         assert resp.status_code == 423
         assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is True
+    finally:
+        controller.stop()
+
+
+# -- Codex re-review fix verification (Issues 1-6) ---------------------------
+
+
+def test_rereview_fix1_pinned_loopback_resolves_once_and_preserves_https_sni(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket as std_socket
+    from app.services import swarmlite
+
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        port = int(url.rsplit(":", 1)[1])
+        calls = 0
+
+        def flaky_getaddrinfo(host, p, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return [(std_socket.AF_INET, std_socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(p)))]
+            # A second resolution would escape loopback if the transport re-resolved.
+            return [(std_socket.AF_INET, std_socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(p)))]
+
+        monkeypatch.setattr(std_socket, "getaddrinfo", flaky_getaddrinfo)
+        hook = swarmlite.LocalControllerHook(f"http://localhost:{port}", timeout_ms=1000)
+        decision = hook.authorize_start({"event": "seat_start", "slug": "pinned"})
+        assert decision["allowed"] is True
+        assert calls == 1, f"Expected exactly 1 DNS resolution, saw {calls}"
+    finally:
+        controller.stop()
+
+    # Verify HTTPS pinned connection dials verified IP directly and preserves SNI/hostname verification.
+    connected_to: list[tuple[str, int]] = []
+    wrapped_hostnames: list[str | None] = []
+
+    class FakeSock:
+        def settimeout(self, timeout):
+            return None
+
+        def connect(self, addr):
+            connected_to.append(addr)
+
+        def close(self):
+            return None
+
+    class FakeContext:
+        def wrap_socket(self, sock, *, server_hostname=None):
+            wrapped_hostnames.append(server_hostname)
+            return sock
+
+    monkeypatch.setattr(std_socket, "socket", lambda family, socktype: FakeSock())
+    conn = swarmlite._PinnedLoopbackHTTPSConnection(
+        host="localhost",
+        port=8443,
+        addresses=[(std_socket.AF_INET, "127.0.0.1")],
+        timeout=1.0,
+        context=FakeContext(),  # type: ignore[arg-type]
+    )
+    conn.connect()
+    assert connected_to == [("127.0.0.1", 8443)]
+    assert wrapped_hostnames == ["localhost"]
+
+
+def test_rereview_fix2_seat_policy_evaluated_atomically_inside_protected_ops(
+    client: TestClient, data_dir: Path
+) -> None:
+    room = make_room(client)
+    seat = make_seat(client, room["id"], "atomic-seat", "Atomic Seat")
+    headers = seat_headers(seat)
+
+    # Policy updates take effect immediately inside seat_post_message and seat_list_messages.
+    store = RoundtableStore(data_dir)
+    client.patch(
+        f"/roundtable/rooms/{room['id']}/seats/{seat['id']}",
+        json={"tool_limit_mode": "enforce", "allowed_tools": ["roundtable_read"]},
+        headers=OWNER,
+    )
+    with pytest.raises(Exception, match="blocked"):
+        store.seat_post_message(seat["id"], "should fail atomically", None)
+    assert store.seat_list_messages(seat["id"]) == []
+
+    # Stop All blocks heartbeat/complete atomically even with a previously authenticated seat dict.
+    client.patch(f"/roundtable/rooms/{room['id']}/seats/{seat['id']}", json={"tool_limit_mode": "off"}, headers=OWNER)
+    client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@atomic-seat work"}, headers=OWNER)
+    job = client.get("/roundtable/seat/jobs/next", headers=headers).json()["job"]
+    client.post("/roundtable/stop-all", json={"reason": "atomic stop"}, headers=OWNER)
+    assert client.post(
+        f"/roundtable/seat/jobs/{job['id']}/heartbeat",
+        json={"claim_token": job["claim_token"], "note": "still going"},
+        headers=headers,
+    ).status_code == 423
+    assert client.post(
+        f"/roundtable/seat/jobs/{job['id']}/complete",
+        json={"claim_token": job["claim_token"], "content": "late reply"},
+        headers=headers,
+    ).status_code == 423
+
+
+def test_rereview_fix3_expiry_committed_once_and_lock_released_before_notify(
+    client: TestClient, data_dir: Path
+) -> None:
+    controller = LocalControllerStub()
+    url = controller.start()
+    lock_acquired_in_callback: list[bool] = []
+
+    def verify_db_unlocked(payload: dict[str, Any]) -> None:
+        # Must be able to take a SQLite write lock inside the callback (zero lock held by Sparkbot!).
+        conn = sqlite3.connect(data_dir / "sparkbot_public.sqlite3", timeout=0.5, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ROLLBACK")
+            lock_acquired_in_callback.append(True)
+        finally:
+            conn.close()
+
+    controller.on_stop = verify_db_unlocked
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True, "controller_timeout_ms": 2000},
+            headers=OWNER,
+        )
+        room = make_room(client)
+        seat = make_seat(client, room["id"], "once-exp", "Once Exp", ttl_seconds=3600)
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            db.execute("UPDATE roundtable_seats SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?", (seat["id"],))
+
+        # Poll the expired seat multiple times across both /me and /jobs/next.
+        assert client.get("/roundtable/seat/me", headers=seat_headers(seat)).status_code == 403
+        assert client.get("/roundtable/seat/me", headers=seat_headers(seat)).status_code == 403
+        assert client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat)).status_code == 403
+
+        expired_events = [e for e in activity_events(client) if e["decision_code"] == "agent-expired"]
+        expired_stops = [s for s in controller.stop_notifications if s.get("event") == "agent_stop" and s.get("reason") == "expired"]
+        assert len(expired_events) == 1
+        assert len(expired_stops) == 1
+        assert lock_acquired_in_callback == [True]
+    finally:
+        controller.stop()
+
+
+def test_rereview_fix4_strict_controller_booleans_and_stale_controller_binding(
+    client: TestClient, data_dir: Path
+) -> None:
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True, "controller_timeout_ms": 2000},
+            headers=OWNER,
+        )
+        room = make_room(client)
+        seat = make_seat(client, room["id"], "strict-bool", "Strict Bool")
+
+        # 1. String "false" for stop_all/revoke must NOT activate Stop All or revoke seat.
+        controller.allow = False
+        controller.stop_all = "false"
+        controller.revoke = "false"
+        denied = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "BadBool", "slug": "bad-bool"},
+            headers=OWNER,
+        )
+        assert denied.status_code == 403
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
+
+        # Non-boolean allow="true" must fail closed.
+        controller.allow = "true"
+        controller.stop_all = False
+        controller.revoke = False
+        denied2 = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "StrTrue", "slug": "str-true"},
+            headers=OWNER,
+        )
+        assert denied2.status_code == 403
+
+        # 2. Stale controller stop_all on seat_start (disabled mid-flight) must NOT trigger Stop All.
+        controller.allow = False
+        controller.stop_all = True
+        controller.revoke = False
+        controller.on_authorize = lambda _: client.patch(
+            "/roundtable/swarmlite/settings", json={"controller_enabled": False}, headers=OWNER
+        )
+        stale_seat = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "StaleStop", "slug": "stale-stop"},
+            headers=OWNER,
+        )
+        assert stale_seat.status_code == 409
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
+
+        # 3. Stale controller revoke & stop_all on job_start (controller URL changed mid-flight) must NOT apply.
+        controller.on_authorize = None
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True},
+            headers=OWNER,
+        )
+        client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@strict-bool job 1"}, headers=OWNER)
+        controller.allow = False
+        controller.stop_all = False
+        controller.revoke = True
+        controller.on_authorize = lambda payload: (
+            client.patch(
+                "/roundtable/swarmlite/settings",
+                json={"controller_url": "http://127.0.0.1:1", "controller_enabled": True},
+                headers=OWNER,
+            )
+            if payload.get("event") == "job_start"
+            else None
+        )
+        assert client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat)).status_code == 204
+        assert client.get("/roundtable/seat/me", headers=seat_headers(seat)).status_code == 200
+
+        # Same for stale stop_all on job_start.
+        controller.on_authorize = None
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True},
+            headers=OWNER,
+        )
+        controller.allow = False
+        controller.stop_all = True
+        controller.revoke = False
+        controller.on_authorize = lambda payload: (
+            client.patch("/roundtable/swarmlite/settings", json={"controller_enabled": False}, headers=OWNER)
+            if payload.get("event") == "job_start"
+            else None
+        )
+        assert client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat)).status_code == 204
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
+
+        codes = [e["decision_code"] for e in activity_events(client)]
+        assert "controller-command-ignored" in codes
+    finally:
+        controller.stop()
+
+
+def test_rereview_fix5_rejects_malformed_controller_urls_at_config_and_runtime(
+    client: TestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    malformed = (
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:",
+        "http://[::1]:",
+        "http://127.0.0.1:8000?bad=1",
+        "http://127.0.0.1:8000/has space",
+    )
+    for bad_url in malformed:
+        resp = client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": bad_url, "controller_enabled": True},
+            headers=OWNER,
+        )
+        assert resp.status_code == 400, f"Expected 400 for {bad_url!r}, got {resp.status_code}"
+
+    room = make_room(client)
+
+    # Corrupted persisted URL in SQLite fails closed with controlled 503 (never raw ValueError/500).
+    client.patch(
+        "/roundtable/swarmlite/settings",
+        json={"controller_url": "http://127.0.0.1:19999", "controller_enabled": True},
+        headers=OWNER,
+    )
+    with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+        db.execute("UPDATE swarmlite_state SET controller_url = 'http://127.0.0.1:notaport' WHERE id = 1")
+    corrupt_resp = client.post(
+        f"/roundtable/rooms/{room['id']}/seats",
+        json={"display_name": "CorruptUrl", "slug": "corrupt-url"},
+        headers=OWNER,
+    )
+    assert corrupt_resp.status_code == 503
+
+    # Invalid URL supplied via environment variables also fails closed with controlled 503.
+    with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+        db.execute("DELETE FROM swarmlite_state")
+    monkeypatch.setenv("SPARKBOT_SWARMLITE_CONTROLLER_ENABLED", "1")
+    monkeypatch.setenv("SPARKBOT_SWARMLITE_CONTROLLER_URL", "http://127.0.0.1:notaport")
+    env_resp = client.post(
+        f"/roundtable/rooms/{room['id']}/seats",
+        json={"display_name": "EnvBadUrl", "slug": "env-bad-url"},
+        headers=OWNER,
+    )
+    assert env_resp.status_code == 503
+
+
+def test_rereview_fix6_rechecks_absolute_expiry_and_starts_relative_ttl_at_insert(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from app.services import roundtable_store
+
+    current_time = [datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(roundtable_store, "_now", lambda: current_time[0])
+
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True, "controller_timeout_ms": 2000},
+            headers=OWNER,
+        )
+        room = make_room(client)
+
+        # Advance the controlled clock by 30 seconds while /authorize is pending.
+        def slow_authorize(_payload: dict[str, Any]) -> None:
+            current_time[0] = current_time[0] + timedelta(seconds=30)
+
+        controller.on_authorize = slow_authorize
+
+        # 1. Absolute expires_at (10s in future at request start) elapses during /authorize -> rejected (400), no seat created.
+        abs_exp = (current_time[0] + timedelta(seconds=10)).isoformat().replace("+00:00", "Z")
+        elapsed = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "ElapsedAbs", "slug": "elapsed-abs", "expires_at": abs_exp},
+            headers=OWNER,
+        )
+        assert elapsed.status_code == 400
+        assert "elapsed" in elapsed.json()["detail"].lower()
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["active_agents"] == 0
+
+        # 2. Relative ttl_seconds=10 starts at insert time -> returned seat is usable with full 10s TTL!
+        rel = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "UsableTtl", "slug": "usable-ttl", "ttl_seconds": 10},
+            headers=OWNER,
+        )
+        assert rel.status_code == 201
+        created = rel.json()
+        assert client.get("/roundtable/seat/me", headers=seat_headers(created)).status_code == 200
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["active_agents"] == 1
     finally:
         controller.stop()
