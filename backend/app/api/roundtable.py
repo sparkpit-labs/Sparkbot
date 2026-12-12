@@ -31,6 +31,7 @@ from app.services.roundtable_store import (
     RoundtableLocked,
     RoundtableNotFound,
     RoundtableStore,
+    RoundtableUnauthorized,
     RoundtableUnavailable,
 )
 
@@ -45,6 +46,8 @@ def store() -> RoundtableStore:
 
 
 def _fail(error: Exception) -> HTTPException:
+    if isinstance(error, RoundtableUnauthorized):
+        return HTTPException(status.HTTP_401_UNAUTHORIZED, str(error))
     if isinstance(error, RoundtableNotFound):
         return HTTPException(status.HTTP_404_NOT_FOUND, str(error))
     if isinstance(error, RoundtableConflict):
@@ -385,8 +388,13 @@ def seat_me(seat: dict = Depends(require_seat)) -> dict:
 @seat_router.post("/tools/check")
 def seat_check_tool(payload: ToolCheckBody, seat: dict = Depends(require_seat_key_only)) -> dict:
     try:
-        return store().check_seat_tool(seat, payload.tool_name, payload.arguments_summary)
-    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
+        return store().check_seat_tool(
+            seat,
+            payload.tool_name,
+            payload.arguments_summary,
+            expected_key_hash=seat.get("_key_hash"),
+        )
+    except (RoundtableError, RoundtableNotFound, RoundtableUnauthorized, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
@@ -397,16 +405,28 @@ def seat_messages(
     seat: dict = Depends(require_seat_key_only),
 ) -> dict:
     try:
-        return {"messages": store().seat_list_messages(seat["id"], after, limit)}
-    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
+        return {
+            "messages": store().seat_list_messages(
+                seat["id"],
+                after,
+                limit,
+                expected_key_hash=seat.get("_key_hash"),
+            )
+        }
+    except (RoundtableError, RoundtableNotFound, RoundtableUnauthorized, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
 @seat_router.post("/messages", status_code=status.HTTP_201_CREATED)
 def seat_post(payload: SeatMessage, seat: dict = Depends(require_seat_key_only)) -> dict:
     try:
-        return store().seat_post_message(seat["id"], payload.content, payload.reply_to_id)
-    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
+        return store().seat_post_message(
+            seat["id"],
+            payload.content,
+            payload.reply_to_id,
+            expected_key_hash=seat.get("_key_hash"),
+        )
+    except (RoundtableError, RoundtableNotFound, RoundtableUnauthorized, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
@@ -415,12 +435,13 @@ def next_job(request: Request, wait: int = Query(default=0, ge=0, le=LONG_POLL_M
     rt = store()
     deadline = time.monotonic() + wait
     shutdown = getattr(request.app.state, "desktop_shutdown", None)
+    key_hash = seat.get("_key_hash")
     while True:
         if shutdown is not None and shutdown.is_set():
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         try:
-            job = rt.claim_next(seat)
-        except (RoundtableForbidden, RoundtableLocked, RoundtableUnavailable) as error:
+            job = rt.claim_next(seat, expected_key_hash=key_hash)
+        except (RoundtableUnauthorized, RoundtableForbidden, RoundtableLocked, RoundtableUnavailable) as error:
             raise _fail(error) from error
         if job is not None:
             return {"job": job}
@@ -435,30 +456,30 @@ def next_job(request: Request, wait: int = Query(default=0, ge=0, le=LONG_POLL_M
 @seat_router.post("/jobs/{job_id}/heartbeat", response_model=None)
 def job_heartbeat(job_id: str, payload: HeartbeatBody, seat: dict = Depends(require_seat_key_only)) -> Any:
     try:
-        return {"job": store().heartbeat(seat, job_id, payload.claim_token, payload.note)}
+        return {"job": store().heartbeat(seat, job_id, payload.claim_token, payload.note, expected_key_hash=seat.get("_key_hash"))}
     except JobConflict as error:
         return _conflict(error)
-    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
+    except (RoundtableError, RoundtableNotFound, RoundtableUnauthorized, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
 @seat_router.post("/jobs/{job_id}/complete", response_model=None)
 def job_complete(job_id: str, payload: CompleteBody, seat: dict = Depends(require_seat_key_only)) -> Any:
     try:
-        return store().complete(seat, job_id, payload.claim_token, payload.content)
+        return store().complete(seat, job_id, payload.claim_token, payload.content, expected_key_hash=seat.get("_key_hash"))
     except JobConflict as error:
         return _conflict(error)
-    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
+    except (RoundtableError, RoundtableNotFound, RoundtableUnauthorized, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 
 @seat_router.post("/jobs/{job_id}/fail", response_model=None)
 def job_fail(job_id: str, payload: FailBody, seat: dict = Depends(require_seat_key_only)) -> Any:
     try:
-        return {"job": store().fail(seat, job_id, payload.claim_token, payload.error, payload.retry)}
+        return {"job": store().fail(seat, job_id, payload.claim_token, payload.error, payload.retry, expected_key_hash=seat.get("_key_hash"))}
     except JobConflict as error:
         return _conflict(error)
-    except (RoundtableError, RoundtableNotFound, RoundtableForbidden, RoundtableLocked) as error:
+    except (RoundtableError, RoundtableNotFound, RoundtableUnauthorized, RoundtableForbidden, RoundtableLocked) as error:
         raise _fail(error) from error
 
 

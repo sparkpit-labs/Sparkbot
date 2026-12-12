@@ -86,6 +86,8 @@ class LocalControllerStub:
         self.allow: Any = True
         self.revoke: Any = False
         self.stop_all: Any = False
+        self.raw_authorize_body: dict[str, Any] | None = None
+        self.raw_authorize_status: int | None = None
         self.redirect_to: str | None = None
         self.reason = "ok"
         self.delay_seconds = 0.0
@@ -119,14 +121,19 @@ class LocalControllerStub:
                     controller.authorize_requests.append(payload)
                     if callable(controller.on_authorize):
                         controller.on_authorize(payload)
-                    body = {
-                        "allow": controller.allow,
-                        "revoke": controller.revoke,
-                        "stop_all": controller.stop_all,
-                        "reason": controller.reason,
-                    }
+                    if controller.raw_authorize_body is not None:
+                        body = controller.raw_authorize_body
+                        status_code = controller.raw_authorize_status or 200
+                    else:
+                        body = {
+                            "allow": controller.allow,
+                            "revoke": controller.revoke,
+                            "stop_all": controller.stop_all,
+                            "reason": controller.reason,
+                        }
+                        status_code = 200 if controller.allow else 403
                     encoded = json.dumps(body).encode("utf-8")
-                    self.send_response(200 if controller.allow else 403)
+                    self.send_response(status_code)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(encoded)))
                     self.end_headers()
@@ -1299,5 +1306,214 @@ def test_rereview_fix6_rechecks_absolute_expiry_and_starts_relative_ttl_at_inser
         created = rel.json()
         assert client.get("/roundtable/seat/me", headers=seat_headers(created)).status_code == 200
         assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["active_agents"] == 1
+    finally:
+        controller.stop()
+
+
+# -- Codex v3 re-review fix verification (4 remaining issues) ----------------
+
+
+def test_v4_fix1_revalidates_seat_key_inside_protected_ops_and_after_controller_trip(
+    client: TestClient, data_dir: Path
+) -> None:
+    from app.services.roundtable_store import RoundtableUnauthorized
+
+    room = make_room(client)
+    seat = make_seat(client, room["id"], "rot-seat", "Rot Seat")
+    store = RoundtableStore(data_dir)
+    stale_snapshot = store.authenticate_seat(seat["key"], allow_inactive=True)
+    assert stale_snapshot is not None and stale_snapshot.get("_key_hash")
+
+    # Claim a job before rotation so heartbeat/complete/fail can also be checked.
+    client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@rot-seat task 1"}, headers=OWNER)
+    job = client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat)).json()["job"]
+
+    # Rotate key after stale_snapshot was authenticated.
+    rotated = client.post(f"/roundtable/rooms/{room['id']}/seats/{seat['id']}/rotate", headers=OWNER).json()
+    assert rotated["key"] != seat["key"]
+
+    with pytest.raises(RoundtableUnauthorized):
+        store.seat_list_messages(seat["id"], expected_key_hash=stale_snapshot["_key_hash"])
+    with pytest.raises(RoundtableUnauthorized):
+        store.seat_post_message(seat["id"], "stale post", None, expected_key_hash=stale_snapshot["_key_hash"])
+    with pytest.raises(RoundtableUnauthorized):
+        store.check_seat_tool(stale_snapshot, "roundtable_read")
+    with pytest.raises(RoundtableUnauthorized):
+        store.heartbeat(stale_snapshot, job["id"], job["claim_token"], "stale beat")
+    with pytest.raises(RoundtableUnauthorized):
+        store.complete(stale_snapshot, job["id"], job["claim_token"], "stale reply")
+    with pytest.raises(RoundtableUnauthorized):
+        store.fail(stale_snapshot, job["id"], job["claim_token"], "stale fail", False)
+
+    # Rotate key DURING the controller /authorize round trip on GET /seat/jobs/next.
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True, "controller_timeout_ms": 2000},
+            headers=OWNER,
+        )
+        client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@rot-seat task 2"}, headers=OWNER)
+        controller.on_authorize = lambda payload: (
+            client.post(f"/roundtable/rooms/{room['id']}/seats/{seat['id']}/rotate", headers=OWNER)
+            if payload.get("event") == "job_start"
+            else None
+        )
+        claim_resp = client.get("/roundtable/seat/jobs/next", headers=seat_headers(rotated))
+        assert claim_resp.status_code == 401
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            pending_count = db.execute(
+                "SELECT COUNT(*) FROM roundtable_jobs WHERE seat_id = ? AND status = 'pending'",
+                (seat["id"],),
+            ).fetchone()[0]
+        assert pending_count == 1
+    finally:
+        controller.stop()
+
+
+def test_v4_fix2_discards_denial_from_replaced_controller_and_leaves_job_pending(
+    client: TestClient, data_dir: Path
+) -> None:
+    ctrl_old = LocalControllerStub()
+    ctrl_new = LocalControllerStub()
+    url_old = ctrl_old.start()
+    url_new = ctrl_new.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url_old, "controller_enabled": True, "controller_timeout_ms": 2000},
+            headers=OWNER,
+        )
+        room = make_room(client)
+        seat = make_seat(client, room["id"], "swap-deny", "Swap Deny")
+        client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@swap-deny evaluate"}, headers=OWNER)
+
+        # Old controller denies, but is replaced by ctrl_new while its denial is in flight!
+        ctrl_old.allow = False
+        ctrl_old.reason = "stale denial from old controller"
+        ctrl_old.on_authorize = lambda payload: (
+            client.patch(
+                "/roundtable/swarmlite/settings",
+                json={"controller_url": url_new, "controller_enabled": True},
+                headers=OWNER,
+            )
+            if payload.get("event") == "job_start"
+            else None
+        )
+        first_poll = client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat))
+        assert first_poll.status_code == 204
+
+        # Job must remain pending (NOT cancelled) so the newly configured controller can approve it.
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            statuses = [r[0] for r in db.execute("SELECT status FROM roundtable_jobs WHERE seat_id = ?", (seat["id"],)).fetchall()]
+        assert statuses == ["pending"]
+
+        ctrl_new.allow = True
+        second_poll = client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat))
+        assert second_poll.status_code == 200
+        assert second_poll.json()["job"]["trigger"]["content"] == "@swap-deny evaluate"
+    finally:
+        ctrl_old.stop()
+        ctrl_new.stop()
+
+
+def test_v4_fix3_rejects_missing_or_contradictory_allow_without_stop_or_revoke(
+    client: TestClient,
+) -> None:
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_url": url, "controller_enabled": True, "controller_timeout_ms": 2000},
+            headers=OWNER,
+        )
+        room = make_room(client)
+        seat = make_seat(client, room["id"], "combo-seat", "Combo Seat")
+
+        # 1. Missing allow field with stop_all=true must NOT trigger Stop All.
+        controller.raw_authorize_body = {"stop_all": True, "reason": "missing allow"}
+        controller.raw_authorize_status = 200
+        assert client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "MissAllow", "slug": "miss-allow"},
+            headers=OWNER,
+        ).status_code == 403
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
+
+        # 2. Contradictory allow=true + stop_all=true must NOT trigger Stop All.
+        controller.raw_authorize_body = {"allow": True, "stop_all": True, "reason": "contradictory"}
+        assert client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "ContraStop", "slug": "contra-stop"},
+            headers=OWNER,
+        ).status_code == 403
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
+
+        # 3. Conflicting allow=true + allowed=false + stop_all=true must NOT trigger Stop All.
+        controller.raw_authorize_body = {"allow": True, "allowed": False, "stop_all": True}
+        assert client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "ConflictBool", "slug": "conflict-bool"},
+            headers=OWNER,
+        ).status_code == 403
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
+
+        # 4. Contradictory allow=true + revoke=true on job_start must NOT revoke the seat.
+        client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@combo-seat go"}, headers=OWNER)
+        controller.raw_authorize_body = {"allow": True, "revoke": True, "reason": "contradictory revoke"}
+        assert client.get("/roundtable/seat/jobs/next", headers=seat_headers(seat)).status_code == 204
+        assert client.get("/roundtable/seat/me", headers=seat_headers(seat)).status_code == 200
+    finally:
+        controller.stop()
+
+
+def test_v4_fix4_audits_concurrent_cap_refusal_from_final_transaction(
+    client: TestClient, data_dir: Path
+) -> None:
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"max_agents": 1, "controller_url": url, "controller_enabled": True, "controller_timeout_ms": 2000},
+            headers=OWNER,
+        )
+        room = make_room(client)
+
+        # Synchronize two concurrent spawns so both pass Tx 1 (0/1 active) and race into Tx 2.
+        barrier = threading.Barrier(2, timeout=5)
+        controller.on_authorize = lambda payload: barrier.wait() if payload.get("event") == "seat_start" else None
+
+        results: list[int] = []
+        lock = threading.Lock()
+
+        def worker(slug: str) -> None:
+            local_client = TestClient(app, base_url=BASE)
+            resp = local_client.post(
+                f"/roundtable/rooms/{room['id']}/seats",
+                json={"display_name": slug.title(), "slug": slug},
+                headers=OWNER,
+            )
+            with lock:
+                results.append(resp.status_code)
+
+        t1 = threading.Thread(target=worker, args=("racer-1",))
+        t2 = threading.Thread(target=worker, args=("racer-2",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        assert sorted(results) == [201, 409]
+        refusals = [
+            e
+            for e in activity_events(client)
+            if e["decision_code"] == "spawn-refused"
+            and isinstance(e.get("payload"), dict)
+            and e["payload"].get("reason") == "agent_cap_reached"
+        ]
+        assert len(refusals) == 1
     finally:
         controller.stop()

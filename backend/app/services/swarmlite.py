@@ -468,24 +468,70 @@ class LocalControllerHook:
 
         has_allowed = "allowed" in data
         has_allow = "allow" in data
-        raw_allowed = data["allowed"] if has_allowed else (data["allow"] if has_allow else False)
-        if not isinstance(raw_allowed, bool):
+        if not has_allowed and not has_allow:
             return {
                 "allowed": False,
                 "reachable": True,
                 "revoke": False,
                 "stop_all": False,
-                "reason": "Local controller returned a non-boolean allow flag",
+                "reason": "Local controller reply is missing an explicit boolean allow/allowed field",
+            }
+        if has_allowed and has_allow:
+            if not isinstance(data["allowed"], bool) or not isinstance(data["allow"], bool):
+                return {
+                    "allowed": False,
+                    "reachable": True,
+                    "revoke": False,
+                    "stop_all": False,
+                    "reason": "Local controller returned a non-boolean allow flag",
+                }
+            if data["allowed"] is not data["allow"]:
+                return {
+                    "allowed": False,
+                    "reachable": True,
+                    "revoke": False,
+                    "stop_all": False,
+                    "reason": "Local controller returned conflicting allow and allowed fields",
+                }
+            raw_allowed = data["allowed"]
+        else:
+            raw_allowed = data["allowed"] if has_allowed else data["allow"]
+            if not isinstance(raw_allowed, bool):
+                return {
+                    "allowed": False,
+                    "reachable": True,
+                    "revoke": False,
+                    "stop_all": False,
+                    "reason": "Local controller returned a non-boolean allow flag",
+                }
+
+        # Inline control actions (stop_all / revoke) require an explicit denial (allow=False).
+        if raw_allowed is True and (raw_revoke is True or raw_stop_all is True):
+            return {
+                "allowed": False,
+                "reachable": True,
+                "revoke": False,
+                "stop_all": False,
+                "reason": "Local controller returned contradictory allow=true with stop_all/revoke",
             }
 
         reason = str(data.get("reason") or data.get("detail") or "").strip()
-        if status_code == 200 and raw_allowed is True and raw_revoke is False and raw_stop_all is False:
+        if status_code == 200 and raw_allowed is True:
             return {
                 "allowed": True,
                 "reachable": True,
                 "revoke": False,
                 "stop_all": False,
                 "reason": reason or "allowed",
+            }
+        if raw_allowed is True:
+            # Non-200 status with allow=true is contradictory; fail closed without side effects.
+            return {
+                "allowed": False,
+                "reachable": True,
+                "revoke": False,
+                "stop_all": False,
+                "reason": reason or f"Controller returned contradictory allow=true with HTTP {status_code}",
             }
         return {
             "allowed": False,
