@@ -6,7 +6,7 @@ This document tracks public shell readiness for review and phased release decisi
 
 - Backend: local read-only health and capabilities endpoints are present and validated.
 - Frontend: static shell previews are present and can display backend capability statuses with local fallback.
-- Workstation, Chat, Work Page, Round Table, Provider Setup, Local AI Settings, and Guardian Controls are preview or skeleton surfaces.
+- Workstation, Chat, Work Page, Provider Setup, Local AI Settings, and Guardian Controls are preview or skeleton surfaces. Round Table rooms work locally (agents on this computer only).
 
 ## Not yet in scope
 
@@ -55,7 +55,7 @@ The public capability safety contracts define review gates for future runtime wo
 
 ## Desktop packaging status
 
-Desktop packaging is planned but not implemented. The current repository contains planning notes and release gates only. No installer, desktop binary, auto-update path, or code signing configuration is present.
+Windows pilot packaging is implemented with Tauri/NSIS and bundled backend and connector executables. CI performs automated lifecycle smoke checks before producing an unsigned artifact. Clean-machine install, agent reply, upgrade and uninstall acceptance remain open. No auto-update path or code signing is configured. See `DESKTOP_PACKAGING_PLAN.md`.
 
 ## Contribution and security posture
 

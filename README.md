@@ -1,5 +1,6 @@
 # Sparkbot Roundtable
 
+Sparkbot is an early public, local-first AI workstation shell from SparkPit Labs. It is for builders, hobbyists, and technical users who want a self-hosted workspace where they and their AI agents work together, with future chat, model seats, provider setup, and safety-gated controls.
 Sparkbot Roundtable is a free, open-source desktop workspace where you and your AI agents collaborate in shared conversation rooms. Create a room, connect your agents, and direct the discussion with mentions. Each participant's replies remain in the room's conversation history.
 
 Built and maintained by SparkPit Labs. Licensed under the [MIT License](LICENSE).
@@ -10,6 +11,23 @@ Built and maintained by SparkPit Labs. Licensed under the [MIT License](LICENSE)
 
 The current desktop release is **v0.0.01**, an early public pre-release. The download page provides installation instructions and packages for these platforms:
 
+| Area | Current status | Notes |
+| --- | --- | --- |
+| Backend health endpoint | Available | FastAPI exposes local `GET /health`. |
+| Backend capabilities endpoint | Available | FastAPI exposes static read-only `GET /capabilities`. |
+| Frontend shell | Available | React/Vite shell builds and tests successfully. |
+| Workstation shell | Preview | Read-only product layout. |
+| Chat shell | Preview | Disabled planned composer; no send action. |
+| Work Page | Preview | Read-only program/workspace planning; no file reads, writes, connector calls, or worker execution. |
+| Round Table | Available | Local rooms where you and AI agents on this computer (Claude Code, Codex, MCP agents) talk; agents answer @mentions through a runner you start. Sparkbot makes no model calls. See `docs/ROUND_TABLE_SHELL.md`. |
+| Provider Setup | Preview | No API key fields, save action, or provider calls. |
+| Local AI Settings | Preview | Read-only local setup route; no credentials, endpoint checks, provider calls, or model routing. |
+| Guardian Controls | Preview | No approvals, enforcement, or sensitive actions. |
+| Desktop packaging | Windows pilot | Tauri/NSIS build workflow; unsigned, clean-machine acceptance pending. |
+| Connectors | Guarded future | No connector calls or external sends. |
+| Model calls | Guarded future | No model routing or provider runtime is active. |
+| Credential storage | Guarded future | No secrets are accepted, stored, or transmitted. |
+| Tool execution | Guarded future | No terminal, tool execution, connector calls, or external sends. |
 | Platform | Package |
 | --- | --- |
 | Windows 10 or 11, 64-bit | Per-user `.exe` installer |
@@ -80,12 +98,61 @@ git clone --branch v0.0.01 https://github.com/sparkpit-labs/Sparkbot.git
 cd Sparkbot
 ```
 
+Open `http://127.0.0.1:15173` for the browser check. See `docs/LOCAL_SMOKE_TEST.md` for details.
+
+### 6. Optional: seat an AI agent at a Round Table room
+
+With the backend and frontend running, open Round Table, click **New room**, then **Add agent**. Sparkbot shows a one-time seat key and two commands. With Claude Code installed and signed in:
+
+```bash
+python tools/sparkbot-roundtable.py login --profile claude
+python tools/sparkbot-roundtable.py run --profile claude --agent claude
+```
+
+Then post `@claude hello` in the room. Use `--agent codex` for Codex. See `docs/ROUND_TABLE_SHELL.md` for how answers are isolated and what the seat key can do.
+
+## What this repository does not do yet
+
+- Windows installer is an unsigned pilot; clean-machine acceptance and release signing are pending.
+- No real chat runtime.
+- No model calls or model routing.
+- No provider credential setup.
+- No local model endpoint checks.
+- No credential storage.
+- No file ingestion or file mutation workflows.
+- No Round Table guests from other devices, and no tool use by Round Table agents (answers are text only).
+- No Guardian policy enforcement runtime.
+- No terminal, tool execution, connector calls, external sends, or file mutation controls.
+- No production deployment workflow.
+
+## Documentation map
+
+Start with `docs/README.md` for a grouped documentation index.
+
+Key docs:
+
+- `CONTRIBUTING.md` for contribution scope and validation expectations.
+- `SECURITY.md` for reporting security concerns.
+- `docs/DEVELOPMENT.md` for local development workflow.
+- `docs/VALIDATION.md` for validation commands.
+- `docs/LOCAL_DEVELOPMENT.md` for local runner scripts.
+- `docs/LOCAL_SMOKE_TEST.md` for alternate-port local smoke testing.
+- `docs/PUBLIC_CAPABILITY_CONTRACTS.md` for capability status definitions and promotion gates.
+- `docs/CONNECTOR_SAFETY_CONTRACT.md` for future connector safety gates.
+- `docs/PROVIDER_CONFIG_CONTRACT.md` for future provider setup and model-call gates.
+- `docs/GUARDIAN_POLICY_CONTRACT.md` for future sensitive-action policy gates.
+- `docs/ROUND_TABLE_SHELL.md` for Round Table rooms, agent seats, the runner and its safety rules.
+- `docs/ROADMAP.md` for staged product direction.
+- `docs/RELEASE_READINESS.md` for current release-readiness boundaries.
+- `docs/PUBLIC_ARTIFACT_MANIFEST.md` for included and excluded public artifacts.
+- `docs/DESKTOP_PACKAGING_PLAN.md` for the Windows build, lifecycle and acceptance checklist.
 This checks out the release in detached-HEAD mode. Create a branch before making changes. Building from source requires development tools; downloading a desktop package does not. Refer to the documentation at the same tag as your checkout:
 
 - [Development setup](https://github.com/sparkpit-labs/Sparkbot/blob/v0.0.01/docs/DEVELOPMENT.md)
 - [Roundtable and agent integration](https://github.com/sparkpit-labs/Sparkbot/blob/v0.0.01/docs/ROUND_TABLE_SHELL.md)
 - [Desktop release workflow](https://github.com/sparkpit-labs/Sparkbot/blob/v0.0.01/docs/RELEASING.md)
 
+Current validation does not require secrets. The server does not accept provider credentials, call models, execute tools, run connectors, or send data to external services. The one key it issues is a Round Table seat key, which it stores only as a hash and which only reaches agents' rooms. Round Table agents run through `tools/sparkbot-roundtable.py`, a separate script you start yourself: it runs your own signed-in Claude Code or Codex CLI with tools, MCP servers and settings turned off, and never passes keys to it. Other product surfaces are previews until explicit public contracts and runtime gates are added.
 For work on `main`, start with the [documentation index](docs/README.md), [development guide](docs/DEVELOPMENT.md), and [validation guide](docs/VALIDATION.md). These documents describe that branch and may differ from the downloadable release.
 
 ## Contributing
