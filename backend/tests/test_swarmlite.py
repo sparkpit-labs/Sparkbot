@@ -1934,6 +1934,21 @@ def test_stale_stop_generation_rejected_and_repeat_delivery_idempotent(
         assert st_mid["controller_stop_id"] == "stop-gen-2"
         assert st_mid["stop_seq"] == seq_after_gen2
 
+        # Conflicting stop_id at the SAME generation (2) MUST NOT displace the active hold!
+        gen2_conflict = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "gen 2 conflict", "source": "controller", "stop_id": "stop-gen-2-conflict", "stop_generation": 2},
+            headers=OWNER,
+        )
+        assert gen2_conflict.status_code == 200
+        assert gen2_conflict.json()["applied"] is False
+        assert gen2_conflict.json()["stale"] is True
+        st_conflict = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_conflict["stopped_all"] is True
+        assert st_conflict["controller_stop_held"] is True
+        assert st_conflict["controller_stop_id"] == "stop-gen-2"
+        assert st_conflict["stop_seq"] == seq_after_gen2
+
         # Repeated delivery of gen 2 with exact-ID revoke is idempotent (keeps stop_id and stop_seq).
         gen2_repeat = client.post(
             "/roundtable/swarmlite/stop-all",

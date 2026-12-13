@@ -714,30 +714,27 @@ class RoundtableStore:
                     )
                     if same_last_ctrl and last_ctrl_gen is not None and cleaned_stop_generation < int(last_ctrl_gen):
                         ignored_stale_generation = True
-                    elif (
-                        not existing_hold
-                        and same_last_ctrl
-                        and last_ctrl_gen is not None
-                        and cleaned_stop_generation == int(last_ctrl_gen)
-                    ):
-                        # Late duplicate for a stop generation that was already cleared.
-                        ignored_stale_generation = True
-                    elif (
-                        existing_hold
-                        and same_active_ctrl
-                        and active_ctrl_gen is not None
-                        and cleaned_stop_generation == int(active_ctrl_gen)
-                        and (cleaned_stop_id is None or cleaned_stop_id == state["controller_stop_id"])
-                    ):
-                        # Repeated delivery for the already-applied controller stop: idempotent.
-                        idempotent_repeat = True
-                        next_stop_seq = int(state.get("stop_seq") or 0)
-                        next_held = True
-                        next_stop_id = state["controller_stop_id"]
-                        next_stop_url = state["controller_stop_url"]
-                        next_stop_gen = active_ctrl_gen
-                        next_last_url = last_ctrl_url
-                        next_last_gen = last_ctrl_gen
+                    elif same_last_ctrl and last_ctrl_gen is not None and cleaned_stop_generation == int(last_ctrl_gen):
+                        if (
+                            existing_hold
+                            and same_active_ctrl
+                            and active_ctrl_gen is not None
+                            and cleaned_stop_generation == int(active_ctrl_gen)
+                            and (cleaned_stop_id is None or cleaned_stop_id == state["controller_stop_id"])
+                        ):
+                            # Repeated delivery for the already-applied controller stop: idempotent.
+                            idempotent_repeat = True
+                            next_stop_seq = int(state.get("stop_seq") or 0)
+                            next_held = True
+                            next_stop_id = state["controller_stop_id"]
+                            next_stop_url = state["controller_stop_url"]
+                            next_stop_gen = active_ctrl_gen
+                            next_last_url = last_ctrl_url
+                            next_last_gen = last_ctrl_gen
+                        else:
+                            # Either this generation was already cleared, or a conflicting stop_id
+                            # attempted to displace an unresolved hold at the same generation.
+                            ignored_stale_generation = True
 
                 if not ignored_stale_generation and not idempotent_repeat:
                     next_stop_seq = int(state.get("stop_seq") or 0) + 1
