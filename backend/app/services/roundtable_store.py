@@ -295,6 +295,7 @@ class RoundtableStore:
                     controller_stop_generation INTEGER,
                     controller_enrolled_url TEXT,
                     controller_enrolled_instance_id TEXT,
+                    controller_enrollment_seq INTEGER NOT NULL DEFAULT 0,
                     controller_last_stop_url TEXT,
                     controller_last_stop_generation INTEGER,
                     stop_seq INTEGER NOT NULL DEFAULT 0,
@@ -356,6 +357,7 @@ class RoundtableStore:
                     "controller_stop_generation": "INTEGER",
                     "controller_enrolled_url": "TEXT",
                     "controller_enrolled_instance_id": "TEXT",
+                    "controller_enrollment_seq": "INTEGER NOT NULL DEFAULT 0",
                     "controller_last_stop_url": "TEXT",
                     "controller_last_stop_generation": "INTEGER",
                     "stop_seq": "INTEGER NOT NULL DEFAULT 0",
@@ -385,10 +387,16 @@ class RoundtableStore:
             connection.execute(
                 """
                 UPDATE swarmlite_state
-                SET controller_enrolled_url = ?, controller_enrolled_instance_id = ?
+                SET controller_enrolled_url = ?,
+                    controller_enrolled_instance_id = ?,
+                    controller_enrollment_seq = CASE WHEN controller_enrollment_seq < 1 THEN 1 ELSE controller_enrollment_seq END
                 WHERE id = 1
                 """,
                 (enrolled_url, enrolled_inst),
+            )
+        elif enrolled_inst is not None and int(row["controller_enrollment_seq"] or 0) == 0:
+            connection.execute(
+                "UPDATE swarmlite_state SET controller_enrollment_seq = 1 WHERE id = 1"
             )
         if row["controller_last_stop_generation"] is not None:
             url_key = row["controller_last_stop_url"] or ""
@@ -454,11 +462,13 @@ class RoundtableStore:
             return None
         self._ensure_state_row(connection, now_iso)
         inst_gen = self._get_controller_generation(connection, controller_url, controller_instance_id)
+        next_enrollment_seq = int(state.get("controller_enrollment_seq") or 0) + 1
         connection.execute(
             """
             UPDATE swarmlite_state
             SET controller_enrolled_url = ?,
                 controller_enrolled_instance_id = ?,
+                controller_enrollment_seq = ?,
                 controller_last_stop_url = ?,
                 controller_last_stop_generation = ?,
                 updated_at = ?
@@ -467,6 +477,7 @@ class RoundtableStore:
             (
                 controller_url,
                 controller_instance_id,
+                next_enrollment_seq,
                 controller_url if inst_gen is not None else None,
                 inst_gen,
                 now_iso,
@@ -481,6 +492,7 @@ class RoundtableStore:
                 "controller_url": controller_url,
                 "controller_id": controller_instance_id,
                 "previous_controller_id": prev_inst,
+                "enrollment_seq": next_enrollment_seq,
                 "last_stop_generation": inst_gen,
             },
         }
@@ -519,6 +531,7 @@ class RoundtableStore:
                 "controller_stop_generation": None,
                 "controller_enrolled_url": None,
                 "controller_enrolled_instance_id": None,
+                "controller_enrollment_seq": 0,
                 "controller_last_stop_url": None,
                 "controller_last_stop_generation": None,
                 "stop_seq": 0,
@@ -539,6 +552,7 @@ class RoundtableStore:
             "controller_stop_generation": row["controller_stop_generation"],
             "controller_enrolled_url": row["controller_enrolled_url"],
             "controller_enrolled_instance_id": row["controller_enrolled_instance_id"],
+            "controller_enrollment_seq": int(row["controller_enrollment_seq"] or 0),
             "controller_last_stop_url": row["controller_last_stop_url"],
             "controller_last_stop_generation": row["controller_last_stop_generation"],
             "stop_seq": int(row["stop_seq"] or 0),
@@ -741,6 +755,7 @@ class RoundtableStore:
                         UPDATE swarmlite_state
                         SET controller_enrolled_url = NULL,
                             controller_enrolled_instance_id = NULL,
+                            controller_enrollment_seq = controller_enrollment_seq + 1,
                             controller_last_stop_url = NULL,
                             controller_last_stop_generation = NULL,
                             updated_at = ?
@@ -784,6 +799,7 @@ class RoundtableStore:
         revoke_seat_ids: list[str] | None = None,
         inline: bool = False,
         expected_controller_url: str | None = None,
+        expected_enrollment_seq: int | None = None,
         expected_seat_id: str | None = None,
         expected_seat_key_hash: str | None = None,
     ) -> dict[str, Any]:
@@ -854,6 +870,10 @@ class RoundtableStore:
                 seat_auth_error = self._verify_seat_key_in_tx(seat_row, expected_seat_key_hash)
             if seat_auth_error is None and expected_controller_url is not None and (
                 not state["controller_enabled"] or state["controller_url"] != expected_controller_url
+            ):
+                ignored_stale_controller = True
+            if seat_auth_error is None and not ignored_stale_controller and expected_enrollment_seq is not None and (
+                int(state.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
             ):
                 ignored_stale_controller = True
             if seat_auth_error is None and not ignored_stale_controller:
@@ -998,6 +1018,9 @@ class RoundtableStore:
                         next_stop_url = None
                         next_stop_instance_id = None
                         next_stop_gen = None
+                    next_enrollment_seq = int(state.get("controller_enrollment_seq") or 0)
+                    if next_enrolled_url != enrolled_url or next_enrolled_instance_id != enrolled_instance:
+                        next_enrollment_seq += 1
                     connection.execute(
                         """
                         UPDATE swarmlite_state
@@ -1011,6 +1034,7 @@ class RoundtableStore:
                             controller_stop_generation = ?,
                             controller_enrolled_url = ?,
                             controller_enrolled_instance_id = ?,
+                            controller_enrollment_seq = ?,
                             controller_last_stop_url = ?,
                             controller_last_stop_generation = ?,
                             stop_seq = ?,
@@ -1027,6 +1051,7 @@ class RoundtableStore:
                             next_stop_gen,
                             next_enrolled_url,
                             next_enrolled_instance_id,
+                            next_enrollment_seq,
                             next_last_url,
                             next_last_gen,
                             next_stop_seq,
@@ -1487,6 +1512,7 @@ class RoundtableStore:
         slug: str | None = None,
         reason: str | None = None,
         expected_controller_url: str | None = None,
+        expected_enrollment_seq: int | None = None,
         expected_seat_key_hash: str | None = None,
     ) -> dict[str, Any]:
         now = _iso(_now())
@@ -1519,9 +1545,15 @@ class RoundtableStore:
 
             if expected_seat_key_hash is not None:
                 seat_auth_error = self._verify_seat_key_in_tx(row, expected_seat_key_hash)
-            if seat_auth_error is None and expected_controller_url is not None:
+            if seat_auth_error is None and (expected_controller_url is not None or expected_enrollment_seq is not None):
                 state = self._read_swarmlite_state(connection)
-                if not state["controller_enabled"] or state["controller_url"] != expected_controller_url:
+                if expected_controller_url is not None and (
+                    not state["controller_enabled"] or state["controller_url"] != expected_controller_url
+                ):
+                    ignored_stale_controller = True
+                elif expected_enrollment_seq is not None and (
+                    int(state.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                ):
                     ignored_stale_controller = True
             if (
                 seat_auth_error is None
@@ -1805,6 +1837,8 @@ class RoundtableStore:
         seat_id = new_id()
         authorized_controller_url: str | None = None
         authorized_controller_id: str | None = None
+        expected_enrollment_seq = int(state.get("controller_enrollment_seq") or 0)
+        expected_stop_seq = int(state.get("stop_seq") or 0)
         if state["controller_enabled"]:
             consulted_url = state["controller_url"]
             if not consulted_url:
@@ -1852,6 +1886,7 @@ class RoundtableStore:
                         controller_id=decision.get("controller_id"),
                         inline=True,
                         expected_controller_url=consulted_url,
+                        expected_enrollment_seq=expected_enrollment_seq,
                     )
                     if stop_res.get("applied", True):
                         raise RoundtableLocked(f"Controller activated Stop All: {decision['reason']}")
@@ -1911,6 +1946,28 @@ class RoundtableStore:
                     }
                 elif state_tx["controller_enabled"] and state_tx["controller_url"] != authorized_controller_url:
                     tx_error = RoundtableConflict("Controller settings changed during authorization; retry adding the agent")
+                elif state_tx["controller_enabled"] and (
+                    int(state_tx.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                    or int(state_tx.get("stop_seq") or 0) != expected_stop_seq
+                ):
+                    tx_error = RoundtableConflict(
+                        "Controller enrollment or stop state changed during authorization; retry adding the agent"
+                    )
+                    refusal_event = {
+                        "action_name": "swarmlite.controller",
+                        "decision_code": "controller-enrollment-stale",
+                        "message": f"Refused spawning @{slug}: authorization predated a committed enrollment or stop change",
+                        "allowed": False,
+                        "payload": {
+                            "room_id": room_id,
+                            "slug": slug,
+                            "controller_url": authorized_controller_url,
+                            "expected_enrollment_seq": expected_enrollment_seq,
+                            "current_enrollment_seq": int(state_tx.get("controller_enrollment_seq") or 0),
+                            "expected_stop_seq": expected_stop_seq,
+                            "current_stop_seq": int(state_tx.get("stop_seq") or 0),
+                        },
+                    }
                 elif (
                     state_tx["controller_enabled"]
                     and authorized_controller_url is not None
@@ -2961,6 +3018,8 @@ class RoundtableStore:
         # Optional local-only controller check before starting an agent job.
         authorized_controller_url: str | None = None
         authorized_controller_id: str | None = None
+        expected_enrollment_seq = int(state.get("controller_enrollment_seq") or 0)
+        expected_stop_seq = int(state.get("stop_seq") or 0)
         if state["controller_enabled"]:
             consulted_url = state["controller_url"]
             if not consulted_url:
@@ -3012,6 +3071,7 @@ class RoundtableStore:
                         controller_id=decision.get("controller_id"),
                         inline=True,
                         expected_controller_url=consulted_url,
+                        expected_enrollment_seq=expected_enrollment_seq,
                         expected_seat_id=seat["id"],
                         expected_seat_key_hash=key_hash,
                     )
@@ -3023,6 +3083,7 @@ class RoundtableStore:
                         seat_id=seat["id"],
                         reason=decision["reason"],
                         expected_controller_url=consulted_url,
+                        expected_enrollment_seq=expected_enrollment_seq,
                         expected_seat_key_hash=key_hash,
                     )
                     if revoke_res.get("applied", True):
@@ -3036,6 +3097,7 @@ class RoundtableStore:
                     reason=code,
                     notice=f"Local controller refused starting @{seat['slug']} ({decision['reason']}).",
                     expected_controller_url=consulted_url,
+                    expected_enrollment_seq=expected_enrollment_seq,
                     expected_seat_id=seat["id"],
                     expected_seat_key_hash=key_hash,
                 )
@@ -3108,6 +3170,28 @@ class RoundtableStore:
             elif state_tx["controller_enabled"] and state_tx["controller_url"] != authorized_controller_url:
                 # Controller settings changed while authorization was pending; do not claim without fresh approval.
                 claim_error = None
+            elif state_tx["controller_enabled"] and (
+                int(state_tx.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                or int(state_tx.get("stop_seq") or 0) != expected_stop_seq
+            ):
+                # Enrollment or Stop All state changed while authorization was pending; leave job pending.
+                claim_error = None
+                lineage_missing_event = {
+                    "action_name": "swarmlite.controller",
+                    "decision_code": "controller-enrollment-stale",
+                    "message": f"Ignored stale job-start approval for @{seat['slug']} after enrollment or stop change",
+                    "allowed": False,
+                    "payload": {
+                        "room_id": seat["room_id"],
+                        "seat_id": seat["id"],
+                        "job_id": pending_job_id,
+                        "controller_url": authorized_controller_url,
+                        "expected_enrollment_seq": expected_enrollment_seq,
+                        "current_enrollment_seq": int(state_tx.get("controller_enrollment_seq") or 0),
+                        "expected_stop_seq": expected_stop_seq,
+                        "current_stop_seq": int(state_tx.get("stop_seq") or 0),
+                    },
+                }
             elif (
                 state_tx["controller_enabled"]
                 and authorized_controller_url is not None
@@ -3198,6 +3282,7 @@ class RoundtableStore:
         reason: str,
         notice: str,
         expected_controller_url: str | None = None,
+        expected_enrollment_seq: int | None = None,
         require_controller_unconfigured: bool = False,
         expected_seat_id: str | None = None,
         expected_seat_key_hash: str | None = None,
@@ -3213,13 +3298,17 @@ class RoundtableStore:
                 ).fetchone()
                 seat_auth_error = self._verify_seat_key_in_tx(seat_row, expected_seat_key_hash)
             if seat_auth_error is None:
-                if expected_controller_url is not None or require_controller_unconfigured:
+                if expected_controller_url is not None or expected_enrollment_seq is not None or require_controller_unconfigured:
                     state = self._read_swarmlite_state(connection)
                     if not state["controller_enabled"]:
                         return False
                     if require_controller_unconfigured and state["controller_url"] is not None:
                         return False
                     if expected_controller_url is not None and state["controller_url"] != expected_controller_url:
+                        return False
+                    if expected_enrollment_seq is not None and (
+                        int(state.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                    ):
                         return False
                 updated = connection.execute(
                     """

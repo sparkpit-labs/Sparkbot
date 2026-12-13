@@ -2226,3 +2226,126 @@ def test_resolved_handoff_scopes_generations_per_enrolled_controller_instance(
         assert old_new_g3.json()["controller_stop_generation"] == 3
     finally:
         controller.stop()
+
+
+def test_delayed_authorization_cannot_roll_back_enrollment_on_seat_start_or_job_claim(
+    client: TestClient, data_dir: Path
+) -> None:
+    """A delayed seat_start or job_start approval from an earlier controller enrollment
+    revision must be rejected without starting work or rolling back controller enrollment."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    room = make_room(client, "Enrollment Race")
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        assert client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_enabled": True, "controller_url": url, "controller_timeout_ms": 5000},
+            headers=OWNER,
+        ).status_code == 200
+
+        # Enroll ctrl-old via an initial seat.
+        controller.controller_id = "ctrl-old"
+        worker_seat = make_seat(client, room["id"], "worker-race", "Worker Race")
+        st0 = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st0["controller_enrolled_instance_id"] == "ctrl-old"
+        seq0 = st0["controller_enrollment_seq"]
+
+        # 1. Delayed seat_start approval from ctrl-old arrives AFTER ctrl-new enrolls.
+        seat_captured = threading.Event()
+        seat_release = threading.Event()
+
+        def _delay_old_seat(payload: dict[str, Any]) -> None:
+            if payload.get("event") == "seat_start" and payload.get("slug") == "late-seat":
+                seat_captured.set()
+                seat_release.wait(timeout=10)
+
+        controller.on_authorize = _delay_old_seat
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            late_seat_fut = pool.submit(
+                client.post,
+                f"/roundtable/rooms/{room['id']}/seats",
+                json={"display_name": "Late Seat", "slug": "late-seat"},
+                headers=OWNER,
+            )
+            assert seat_captured.wait(timeout=5)
+            # Replacement controller enrolls while late-seat is waiting on old approval.
+            controller.on_authorize = None
+            controller.controller_id = "ctrl-new"
+            new_seat = make_seat(client, room["id"], "new-enrolled", "New Enrolled")
+            st_new = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+            assert st_new["controller_enrolled_instance_id"] == "ctrl-new"
+            assert st_new["controller_enrollment_seq"] == seq0 + 1
+
+            # Release delayed response (remember LocalControllerStub reads controller_id after on_authorize,
+            # so use raw_authorize_body for exact old_id return before release).
+            controller.raw_authorize_body = {"allow": True, "reason": "ok", "controller_id": "ctrl-old"}
+            seat_release.set()
+            late_seat_resp = late_seat_fut.result(timeout=10)
+            controller.raw_authorize_body = None
+
+        assert late_seat_resp.status_code == 409
+        st_after_seat = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_after_seat["controller_enrolled_instance_id"] == "ctrl-new"
+        assert st_after_seat["controller_enrollment_seq"] == seq0 + 1
+
+        # 2. Delayed job_start approval from ctrl-new arrives AFTER ctrl-newer enrolls.
+        client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@worker-race check"}, headers=OWNER)
+        job_captured = threading.Event()
+        job_release = threading.Event()
+
+        def _delay_old_job(payload: dict[str, Any]) -> None:
+            if payload.get("event") == "job_start" and payload.get("seat_id") == worker_seat["id"]:
+                job_captured.set()
+                job_release.wait(timeout=10)
+
+        controller.on_authorize = _delay_old_job
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            late_job_fut = pool.submit(
+                client.get,
+                "/roundtable/seat/jobs/next",
+                headers=seat_headers(worker_seat),
+            )
+            assert job_captured.wait(timeout=5)
+            controller.on_authorize = None
+            controller.controller_id = "ctrl-newer"
+            newest_seat = make_seat(client, room["id"], "newer-enrolled", "Newer Enrolled")
+            st_newer = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+            assert st_newer["controller_enrolled_instance_id"] == "ctrl-newer"
+            assert st_newer["controller_enrollment_seq"] == seq0 + 2
+
+            controller.raw_authorize_body = {"allow": True, "reason": "ok", "controller_id": "ctrl-new"}
+            job_release.set()
+            late_job_resp = late_job_fut.result(timeout=10)
+            controller.raw_authorize_body = None
+
+        assert late_job_resp.status_code == 204
+        st_after_job = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_after_job["controller_enrolled_instance_id"] == "ctrl-newer"
+        assert st_after_job["controller_enrollment_seq"] == seq0 + 2
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            statuses = [r[0] for r in db.execute("SELECT status FROM roundtable_jobs WHERE seat_id = ?", (worker_seat["id"],)).fetchall()]
+        assert statuses == ["pending"]
+
+        # Fresh retry under ctrl-newer claims the job cleanly, and ctrl-newer's first Stop All succeeds.
+        fresh_job = client.get("/roundtable/seat/jobs/next", headers=seat_headers(worker_seat))
+        assert fresh_job.status_code == 200
+        stop_newer = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "ctrl-newer first stop",
+                "source": "controller",
+                "stop_id": "newer-s1",
+                "stop_generation": 1,
+                "controller_id": "ctrl-newer",
+                "revoke_seat_ids": [new_seat["id"], newest_seat["id"]],
+            },
+            headers=OWNER,
+        )
+        assert stop_newer.status_code == 200
+        assert stop_newer.json()["applied"] is True
+        assert stop_newer.json()["stopped_all"] is True
+        assert client.get("/roundtable/seat/me", headers=seat_headers(newest_seat)).status_code == 401
+    finally:
+        controller.stop()
