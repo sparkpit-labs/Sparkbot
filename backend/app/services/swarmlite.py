@@ -526,6 +526,17 @@ class LocalControllerHook:
             }
         cleaned_stop_id = raw_stop_id.strip()[:128] if isinstance(raw_stop_id, str) and raw_stop_id.strip() else None
 
+        raw_stop_gen = data.get("stop_generation")
+        if raw_stop_gen is not None and (isinstance(raw_stop_gen, bool) or not isinstance(raw_stop_gen, int) or raw_stop_gen < 1):
+            return {
+                "allowed": False,
+                "reachable": True,
+                "revoke": False,
+                "stop_all": False,
+                "reason": "Local controller returned an invalid stop_generation",
+            }
+        cleaned_stop_gen = int(raw_stop_gen) if isinstance(raw_stop_gen, int) and not isinstance(raw_stop_gen, bool) else None
+
         reason = str(data.get("reason") or data.get("detail") or "").strip()
         if status_code == 200 and raw_allowed is True:
             return {
@@ -550,6 +561,7 @@ class LocalControllerHook:
             "revoke": raw_revoke,
             "stop_all": raw_stop_all,
             "stop_id": cleaned_stop_id if raw_stop_all else None,
+            "stop_generation": cleaned_stop_gen if raw_stop_all else None,
             "reason": reason or f"Controller denied start (HTTP {status_code})",
         }
 

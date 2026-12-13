@@ -1889,3 +1889,84 @@ def test_late_inline_denial_preserves_correlated_controller_stop_id(
         assert res_ok.json()["stopped_all"] is False
     finally:
         controller.stop()
+
+
+def test_stale_stop_generation_rejected_and_repeat_delivery_idempotent(
+    client: TestClient,
+) -> None:
+    """Sparkbot validates controller-scoped stop_generation inside the hold transaction:
+    a late older Stop All cannot overwrite a newer stop, repeated delivery of the active
+    stop is idempotent, and a late duplicate of an already-cleared stop is ignored."""
+    room = make_room(client, "Stop Generation Order")
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        assert client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_enabled": True, "controller_url": url, "controller_timeout_ms": 5000},
+            headers=OWNER,
+        ).status_code == 200
+        seat = make_seat(client, room["id"], "worker", "Worker")
+
+        # Newer generation (2) commits first.
+        gen2 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "gen 2 stop", "source": "controller", "stop_id": "stop-gen-2", "stop_generation": 2},
+            headers=OWNER,
+        )
+        assert gen2.status_code == 200
+        assert gen2.json()["applied"] is True
+        assert gen2.json()["stop_id"] == "stop-gen-2"
+        seq_after_gen2 = gen2.json()["stop_seq"]
+
+        # Older generation (1) arrives late -> ignored; gen 2 hold stays intact!
+        gen1_late = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "gen 1 late", "source": "controller", "stop_id": "stop-gen-1", "stop_generation": 1},
+            headers=OWNER,
+        )
+        assert gen1_late.status_code == 200
+        assert gen1_late.json()["applied"] is False
+        assert gen1_late.json()["stale"] is True
+        st_mid = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_mid["stopped_all"] is True
+        assert st_mid["controller_stop_held"] is True
+        assert st_mid["controller_stop_id"] == "stop-gen-2"
+        assert st_mid["stop_seq"] == seq_after_gen2
+
+        # Repeated delivery of gen 2 with exact-ID revoke is idempotent (keeps stop_id and stop_seq).
+        gen2_repeat = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "gen 2 retry",
+                "source": "controller",
+                "stop_id": "stop-gen-2",
+                "stop_generation": 2,
+                "revoke_seat_ids": [seat["id"]],
+            },
+            headers=OWNER,
+        )
+        assert gen2_repeat.status_code == 200
+        assert gen2_repeat.json()["applied"] is True
+        assert gen2_repeat.json()["already_applied"] is True
+        assert gen2_repeat.json()["stop_id"] == "stop-gen-2"
+        assert gen2_repeat.json()["stop_seq"] == seq_after_gen2
+        assert gen2_repeat.json()["revoked_seat_ids"] == [seat["id"]]
+        assert client.get("/roundtable/seat/me", headers=seat_headers(seat)).status_code == 401
+
+        # Clear gen 2 via Resume All.
+        assert client.post("/roundtable/resume-all", headers=OWNER).status_code == 200
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
+
+        # Late duplicate of already-cleared gen 2 must NOT re-stop Sparkbot.
+        gen2_after_resume = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "gen 2 late dup", "source": "controller", "stop_id": "stop-gen-2", "stop_generation": 2},
+            headers=OWNER,
+        )
+        assert gen2_after_resume.status_code == 200
+        assert gen2_after_resume.json()["applied"] is False
+        assert gen2_after_resume.json()["stale"] is True
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
+    finally:
+        controller.stop()
