@@ -555,6 +555,7 @@ class LocalControllerHook:
                 "reachable": True,
                 "revoke": False,
                 "stop_all": False,
+                "controller_id": cleaned_ctrl_id,
                 "reason": reason or "allowed",
             }
         if raw_allowed is True:

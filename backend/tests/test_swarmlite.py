@@ -86,6 +86,7 @@ class LocalControllerStub:
         self.allow: Any = True
         self.revoke: Any = False
         self.stop_all: Any = False
+        self.controller_id: str | None = None
         self.raw_authorize_body: dict[str, Any] | None = None
         self.raw_authorize_status: int | None = None
         self.redirect_to: str | None = None
@@ -131,6 +132,8 @@ class LocalControllerStub:
                             "stop_all": controller.stop_all,
                             "reason": controller.reason,
                         }
+                        if controller.controller_id is not None:
+                            body["controller_id"] = controller.controller_id
                         status_code = 200 if controller.allow else 403
                     encoded = json.dumps(body).encode("utf-8")
                     self.send_response(status_code)
@@ -2073,11 +2076,153 @@ def test_fresh_controller_lineage_cannot_displace_unresolved_hold_even_at_higher
         assert orig_g2.json()["stop_id"] == "stop-orig-2"
         assert orig_g2.json()["controller_stop_generation"] == 2
 
-        # Resume All passes controller_id='ctrl-orig' and succeeds when authorized.
+        # Resume All passes controller_id='ctrl-orig' and requires matching controller_id to release the hold.
+        controller.controller_id = "ctrl-fresh"
+        assert client.post("/roundtable/resume-all", headers=OWNER).status_code == 423
+        controller.controller_id = None
+        assert client.post("/roundtable/resume-all", headers=OWNER).status_code == 423
+        controller.controller_id = "ctrl-orig"
         res = client.post("/roundtable/resume-all", headers=OWNER)
         assert res.status_code == 200
         assert controller.authorize_requests[-1]["event"] == "resume_all"
         assert controller.authorize_requests[-1]["controller_id"] == "ctrl-orig"
         assert controller.authorize_requests[-1]["stop_id"] == "stop-orig-2"
+    finally:
+        controller.stop()
+
+
+def test_resolved_handoff_scopes_generations_per_enrolled_controller_instance(
+    client: TestClient,
+) -> None:
+    """After an original controller's hold is resolved, a replacement controller at the same
+    URL establishes its stop authority atomically on admission with its own generation history,
+    old controllers cannot replay prior generations, and unnamed responses fail closed."""
+    room = make_room(client, "Resolved Handoff")
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        # Create an ordinary seat while controller is off, then enable the controller.
+        ordinary = make_seat(client, room["id"], "ordinary", "Ordinary")
+        assert client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_enabled": True, "controller_url": url, "controller_timeout_ms": 5000},
+            headers=OWNER,
+        ).status_code == 200
+
+        # 1. Original controller ('ctrl-orig') admits a seat, runs gen 1 & gen 2, and resolves its hold.
+        controller.controller_id = "ctrl-orig"
+        tracked_old = make_seat(client, room["id"], "tracked-old", "Tracked Old")
+        st_enr = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_enr["controller_enrolled_instance_id"] == "ctrl-orig"
+
+        g1 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "orig g1", "source": "controller", "stop_id": "orig-s1", "stop_generation": 1, "controller_id": "ctrl-orig"},
+            headers=OWNER,
+        )
+        assert g1.status_code == 200 and g1.json()["applied"] is True
+        g2 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "orig g2",
+                "source": "controller",
+                "stop_id": "orig-s2",
+                "stop_generation": 2,
+                "controller_id": "ctrl-orig",
+                "revoke_seat_ids": [tracked_old["id"]],
+            },
+            headers=OWNER,
+        )
+        assert g2.status_code == 200 and g2.json()["applied"] is True
+        res1 = client.post("/roundtable/resume-all", headers=OWNER)
+        assert res1.status_code == 200
+        assert res1.json()["controller_last_stop_generation"] == 2
+        assert res1.json()["controller_enrolled_instance_id"] == "ctrl-orig"
+        assert client.get("/roundtable/seat/me", headers=seat_headers(ordinary)).status_code == 200
+        assert client.get("/roundtable/seat/me", headers=seat_headers(tracked_old)).status_code == 401
+
+        # 2. Before enrollment, a fresh instance cannot stop Sparkbot, and an unnamed controller
+        #    cannot admit a seat at the same URL while a lineage-tracked controller is enrolled.
+        pre_fresh = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "unenrolled fresh", "source": "controller", "stop_id": "fresh-pre", "stop_generation": 1, "controller_id": "ctrl-fresh"},
+            headers=OWNER,
+        )
+        assert pre_fresh.status_code == 200
+        assert pre_fresh.json()["applied"] is False
+        assert pre_fresh.json()["lineage_conflict"] is True
+
+        controller.controller_id = None
+        unnamed_resp = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "Unnamed", "slug": "unnamed"},
+            headers=OWNER,
+        )
+        assert unnamed_resp.status_code == 409
+
+        # 3. Replacement controller ('ctrl-fresh') admits a seat -> enrolled atomically with clean generation history.
+        controller.controller_id = "ctrl-fresh"
+        tracked_new = make_seat(client, room["id"], "tracked-new", "Tracked New")
+        st_fresh = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_fresh["controller_enrolled_instance_id"] == "ctrl-fresh"
+        assert st_fresh["controller_last_stop_generation"] is None
+
+        # 4. Replacement's FIRST Stop All (generation 1) IS honored and stops both ordinary and new seats.
+        fresh_g1 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "fresh g1",
+                "source": "controller",
+                "stop_id": "fresh-s1",
+                "stop_generation": 1,
+                "controller_id": "ctrl-fresh",
+                "revoke_seat_ids": [tracked_new["id"]],
+            },
+            headers=OWNER,
+        )
+        assert fresh_g1.status_code == 200
+        assert fresh_g1.json()["applied"] is True
+        assert fresh_g1.json()["stopped_all"] is True
+        assert fresh_g1.json()["controller_stop_instance_id"] == "ctrl-fresh"
+        assert fresh_g1.json()["controller_stop_generation"] == 1
+        assert client.get("/roundtable/seat/me", headers=seat_headers(ordinary)).status_code == 423
+        assert client.get("/roundtable/seat/me", headers=seat_headers(tracked_new)).status_code == 401
+
+        # 5. Old controller ('ctrl-orig') cannot displace ctrl-fresh's hold even at generation 3.
+        old_g3 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "old g3", "source": "controller", "stop_id": "orig-s3", "stop_generation": 3, "controller_id": "ctrl-orig"},
+            headers=OWNER,
+        )
+        assert old_g3.status_code == 200
+        assert old_g3.json()["applied"] is False
+        assert old_g3.json()["lineage_conflict"] is True
+
+        # 6. Resolve ctrl-fresh's hold, then re-enroll ctrl-orig -> ctrl-orig's persisted high-water mark (2)
+        #    still blocks replay of gen 2, while gen 3 succeeds.
+        assert client.post("/roundtable/resume-all", headers=OWNER).status_code == 200
+        controller.controller_id = "ctrl-orig"
+        make_seat(client, room["id"], "tracked-return", "Tracked Return")
+        st_ret = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_ret["controller_enrolled_instance_id"] == "ctrl-orig"
+        assert st_ret["controller_last_stop_generation"] == 2
+
+        old_replay_g2 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "orig replay g2", "source": "controller", "stop_id": "orig-s2", "stop_generation": 2, "controller_id": "ctrl-orig"},
+            headers=OWNER,
+        )
+        assert old_replay_g2.status_code == 200
+        assert old_replay_g2.json()["applied"] is False
+        assert old_replay_g2.json()["stale"] is True
+
+        old_new_g3 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "orig g3", "source": "controller", "stop_id": "orig-s3", "stop_generation": 3, "controller_id": "ctrl-orig"},
+            headers=OWNER,
+        )
+        assert old_new_g3.status_code == 200
+        assert old_new_g3.json()["applied"] is True
+        assert old_new_g3.json()["controller_stop_generation"] == 3
     finally:
         controller.stop()
