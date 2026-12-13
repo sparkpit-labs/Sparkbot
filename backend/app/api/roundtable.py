@@ -135,6 +135,7 @@ class StopAllBody(BaseModel):
     requester: str | None = Field(default=None, max_length=60)
     stop_id: str | None = Field(default=None, max_length=128)
     stop_generation: int | None = Field(default=None, ge=1)
+    controller_id: str | None = Field(default=None, max_length=128)
     revoke_seat_ids: list[str] | None = None
 
 
@@ -224,6 +225,7 @@ def controller_stop_all_agents(payload: StopAllBody | None = None) -> dict[str, 
     requester = payload.requester if payload is not None else source
     stop_id = payload.stop_id if payload is not None else None
     stop_generation = payload.stop_generation if payload is not None else None
+    controller_id = payload.controller_id if payload is not None else None
     revoke_seat_ids = payload.revoke_seat_ids if payload is not None else None
     try:
         return store().stop_all(
@@ -232,6 +234,7 @@ def controller_stop_all_agents(payload: StopAllBody | None = None) -> dict[str, 
             requester=requester,
             stop_id=stop_id,
             stop_generation=stop_generation,
+            controller_id=controller_id,
             revoke_seat_ids=revoke_seat_ids,
         )
     except (RoundtableError, RoundtableNotFound, RoundtableConflict, RoundtableForbidden, RoundtableLocked, RoundtableUnavailable) as error:

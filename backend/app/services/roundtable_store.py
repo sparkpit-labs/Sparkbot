@@ -291,6 +291,7 @@ class RoundtableStore:
                     controller_stop_held INTEGER NOT NULL DEFAULT 0,
                     controller_stop_id TEXT,
                     controller_stop_url TEXT,
+                    controller_stop_instance_id TEXT,
                     controller_stop_generation INTEGER,
                     controller_last_stop_url TEXT,
                     controller_last_stop_generation INTEGER,
@@ -339,6 +340,7 @@ class RoundtableStore:
                     "controller_stop_held": "INTEGER NOT NULL DEFAULT 0",
                     "controller_stop_id": "TEXT",
                     "controller_stop_url": "TEXT",
+                    "controller_stop_instance_id": "TEXT",
                     "controller_stop_generation": "INTEGER",
                     "controller_last_stop_url": "TEXT",
                     "controller_last_stop_generation": "INTEGER",
@@ -383,6 +385,7 @@ class RoundtableStore:
                 "controller_stop_held": False,
                 "controller_stop_id": None,
                 "controller_stop_url": None,
+                "controller_stop_instance_id": None,
                 "controller_stop_generation": None,
                 "controller_last_stop_url": None,
                 "controller_last_stop_generation": None,
@@ -400,6 +403,7 @@ class RoundtableStore:
             "controller_stop_held": bool(row["controller_stop_held"]),
             "controller_stop_id": row["controller_stop_id"],
             "controller_stop_url": row["controller_stop_url"],
+            "controller_stop_instance_id": row["controller_stop_instance_id"],
             "controller_stop_generation": row["controller_stop_generation"],
             "controller_last_stop_url": row["controller_last_stop_url"],
             "controller_last_stop_generation": row["controller_last_stop_generation"],
@@ -629,6 +633,7 @@ class RoundtableStore:
         requester: str | None = None,
         stop_id: str | None = None,
         stop_generation: int | None = None,
+        controller_id: str | None = None,
         revoke_seat_ids: list[str] | None = None,
         inline: bool = False,
         expected_controller_url: str | None = None,
@@ -650,6 +655,11 @@ class RoundtableStore:
             if isinstance(stop_generation, bool) or not isinstance(stop_generation, int) or stop_generation < 1:
                 raise RoundtableError("stop_generation must be a positive integer")
             cleaned_stop_generation = int(stop_generation)
+        cleaned_controller_id: str | None = None
+        if controller_id is not None:
+            if not isinstance(controller_id, str):
+                raise RoundtableError("controller_id must be a string")
+            cleaned_controller_id = controller_id.strip()[:128] or None
         cleaned_revoke_seat_ids: list[str] = []
         if revoke_seat_ids is not None:
             if not isinstance(revoke_seat_ids, list):
@@ -668,6 +678,7 @@ class RoundtableStore:
                     cleaned_revoke_seat_ids.append(sid)
         ignored_stale_controller = False
         ignored_stale_generation = False
+        lineage_conflict = False
         idempotent_repeat = False
         seat_auth_error: Exception | None = None
         stopped_rooms = 0
@@ -676,6 +687,7 @@ class RoundtableStore:
         next_held = False
         next_stop_id: str | None = None
         next_stop_url: str | None = None
+        next_stop_instance_id: str | None = None
         next_stop_gen: int | None = None
         next_last_url: str | None = None
         next_last_gen: int | None = None
@@ -703,9 +715,23 @@ class RoundtableStore:
                 last_ctrl_url = state.get("controller_last_stop_url")
                 last_ctrl_gen = state.get("controller_last_stop_generation")
                 active_ctrl_gen = state.get("controller_stop_generation")
+                active_ctrl_instance = state.get("controller_stop_instance_id")
 
-                # Controller-scoped stop generation check in the same transaction that changes the hold.
-                if cleaned_source == "controller" and cleaned_stop_generation is not None:
+                # 1. Controller-state continuity check: an unresolved hold placed by a controller
+                #    instance can NEVER be displaced by a different or fresh controller instance,
+                #    even if the newcomer sends a higher stop_generation counter.
+                if (
+                    cleaned_source == "controller"
+                    and not inline
+                    and existing_hold
+                    and active_ctrl_instance is not None
+                    and cleaned_controller_id != active_ctrl_instance
+                ):
+                    ignored_stale_generation = True
+                    lineage_conflict = True
+
+                # 2. Controller-scoped stop generation check in the same transaction that changes the hold.
+                if not ignored_stale_generation and cleaned_source == "controller" and cleaned_stop_generation is not None:
                     same_last_ctrl = (origin_url is not None and last_ctrl_url == origin_url) or (
                         origin_url is None and last_ctrl_url is None
                     )
@@ -728,6 +754,7 @@ class RoundtableStore:
                             next_held = True
                             next_stop_id = state["controller_stop_id"]
                             next_stop_url = state["controller_stop_url"]
+                            next_stop_instance_id = active_ctrl_instance
                             next_stop_gen = active_ctrl_gen
                             next_last_url = last_ctrl_url
                             next_last_gen = last_ctrl_gen
@@ -746,11 +773,13 @@ class RoundtableStore:
                             next_held = True
                             next_stop_id = state["controller_stop_id"]
                             next_stop_url = state["controller_stop_url"]
+                            next_stop_instance_id = active_ctrl_instance
                             next_stop_gen = active_ctrl_gen
                         elif cleaned_stop_id is not None:
                             next_held = True
                             next_stop_id = cleaned_stop_id
                             next_stop_url = origin_url
+                            next_stop_instance_id = cleaned_controller_id
                             next_stop_gen = cleaned_stop_generation
                             if cleaned_stop_generation is not None:
                                 next_last_url = origin_url
@@ -761,11 +790,13 @@ class RoundtableStore:
                             next_held = False
                             next_stop_id = None
                             next_stop_url = None
+                            next_stop_instance_id = None
                             next_stop_gen = None
                     elif cleaned_source == "controller":
                         next_held = True
                         next_stop_id = cleaned_stop_id or f"stop_{secrets.token_hex(12)}"
                         next_stop_url = origin_url
+                        next_stop_instance_id = cleaned_controller_id
                         next_stop_gen = cleaned_stop_generation
                         if cleaned_stop_generation is not None:
                             next_last_url = origin_url
@@ -775,11 +806,13 @@ class RoundtableStore:
                         next_held = True
                         next_stop_id = state["controller_stop_id"]
                         next_stop_url = state["controller_stop_url"]
+                        next_stop_instance_id = active_ctrl_instance
                         next_stop_gen = active_ctrl_gen
                     else:
                         next_held = False
                         next_stop_id = None
                         next_stop_url = None
+                        next_stop_instance_id = None
                         next_stop_gen = None
                     connection.execute(
                         """
@@ -790,6 +823,7 @@ class RoundtableStore:
                             controller_stop_held = ?,
                             controller_stop_id = ?,
                             controller_stop_url = ?,
+                            controller_stop_instance_id = ?,
                             controller_stop_generation = ?,
                             controller_last_stop_url = ?,
                             controller_last_stop_generation = ?,
@@ -803,6 +837,7 @@ class RoundtableStore:
                             int(next_held),
                             next_stop_id,
                             next_stop_url,
+                            next_stop_instance_id,
                             next_stop_gen,
                             next_last_url,
                             next_last_gen,
@@ -923,13 +958,18 @@ class RoundtableStore:
             current_status = self.get_swarmlite_status()
             self._log_event(
                 action_name="swarmlite.controller",
-                decision_code="controller-stop-stale-ignored",
-                message=f"Ignored stale controller Stop All (generation {cleaned_stop_generation})",
+                decision_code="controller-stop-lineage-conflict" if lineage_conflict else "controller-stop-stale-ignored",
+                message=(
+                    "Ignored controller Stop All from a different controller instance while an unresolved hold is active"
+                    if lineage_conflict
+                    else f"Ignored stale controller Stop All (generation {cleaned_stop_generation})"
+                ),
                 allowed=False,
                 payload={
                     "command": "stop_all",
                     "stale_stop_id": cleaned_stop_id,
                     "stale_generation": cleaned_stop_generation,
+                    "lineage_conflict": lineage_conflict,
                     "current_stop_id": current_status.get("controller_stop_id"),
                     "current_generation": current_status.get("controller_last_stop_generation"),
                 },
@@ -938,6 +978,7 @@ class RoundtableStore:
                 **current_status,
                 "applied": False,
                 "stale": True,
+                "lineage_conflict": lineage_conflict,
                 "source": cleaned_source,
                 "requester": cleaned_requester,
                 "stop_id": current_status.get("controller_stop_id"),
@@ -1044,10 +1085,12 @@ class RoundtableStore:
         expected_stop_seq: int | None = None
         expected_controller_url: str | None = None
         expected_stop_url: str | None = None
+        expected_stop_instance: str | None = None
         if initial_state["stopped_all"] and initial_state["controller_stop_held"]:
             expected_stop_id = initial_state["controller_stop_id"]
             expected_stop_seq = int(initial_state.get("stop_seq") or 0)
             expected_stop_url = initial_state.get("controller_stop_url")
+            expected_stop_instance = initial_state.get("controller_stop_instance_id")
             consulted_url = initial_state["controller_url"]
             if expected_stop_url and (not initial_state["controller_enabled"] or consulted_url != expected_stop_url):
                 self._log_event(
@@ -1086,15 +1129,16 @@ class RoundtableStore:
                     payload={"event": "resume_all", "stop_id": expected_stop_id, "stop_seq": expected_stop_seq},
                 )
                 raise RoundtableUnavailable(str(error)) from error
-            decision = hook.authorize_start(
-                {
-                    "event": "resume_all",
-                    "stop_id": expected_stop_id,
-                    "stop_seq": expected_stop_seq,
-                    "stopped_at": initial_state["stopped_at"],
-                    "reason": initial_state["stopped_reason"],
-                }
-            )
+            resume_payload: dict[str, Any] = {
+                "event": "resume_all",
+                "stop_id": expected_stop_id,
+                "stop_seq": expected_stop_seq,
+                "stopped_at": initial_state["stopped_at"],
+                "reason": initial_state["stopped_reason"],
+            }
+            if expected_stop_instance:
+                resume_payload["controller_id"] = expected_stop_instance
+            decision = hook.authorize_start(resume_payload)
             if not decision["allowed"]:
                 if not decision["reachable"]:
                     self._log_event(
@@ -1135,6 +1179,7 @@ class RoundtableStore:
                         not current["controller_stop_held"]
                         or current["controller_stop_id"] != expected_stop_id
                         or current.get("controller_stop_url") != expected_stop_url
+                        or current.get("controller_stop_instance_id") != expected_stop_instance
                         or int(current.get("stop_seq") or 0) != expected_stop_seq
                         or not current["controller_enabled"]
                         or current["controller_url"] != expected_controller_url
@@ -1178,6 +1223,7 @@ class RoundtableStore:
                         controller_stop_held = 0,
                         controller_stop_id = NULL,
                         controller_stop_url = NULL,
+                        controller_stop_instance_id = NULL,
                         controller_stop_generation = NULL,
                         updated_at = ?
                     WHERE id = 1
@@ -1600,6 +1646,7 @@ class RoundtableStore:
                         requester="controller",
                         stop_id=decision.get("stop_id"),
                         stop_generation=decision.get("stop_generation"),
+                        controller_id=decision.get("controller_id"),
                         inline=True,
                         expected_controller_url=consulted_url,
                     )
@@ -2731,6 +2778,7 @@ class RoundtableStore:
                         requester="controller",
                         stop_id=decision.get("stop_id"),
                         stop_generation=decision.get("stop_generation"),
+                        controller_id=decision.get("controller_id"),
                         inline=True,
                         expected_controller_url=consulted_url,
                         expected_seat_id=seat["id"],

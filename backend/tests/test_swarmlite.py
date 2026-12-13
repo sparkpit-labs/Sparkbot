@@ -1985,3 +1985,99 @@ def test_stale_stop_generation_rejected_and_repeat_delivery_idempotent(
         assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is False
     finally:
         controller.stop()
+
+
+def test_fresh_controller_lineage_cannot_displace_unresolved_hold_even_at_higher_generation(
+    client: TestClient,
+) -> None:
+    """An unresolved controller-held stop is bound to its originating controller_id lineage.
+    A fresh controller instance at the same URL cannot displace it at equal generation OR
+    at a higher generation, while the originating controller_id can advance its own hold."""
+    room = make_room(client, "Stop Lineage Continuity")
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        assert client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_enabled": True, "controller_url": url, "controller_timeout_ms": 5000},
+            headers=OWNER,
+        ).status_code == 200
+        make_seat(client, room["id"], "worker", "Worker")
+
+        # Original controller places generation 1 hold with controller_id='ctrl-orig'.
+        orig = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "orig retire",
+                "source": "controller",
+                "stop_id": "stop-orig-1",
+                "stop_generation": 1,
+                "controller_id": "ctrl-orig",
+            },
+            headers=OWNER,
+        )
+        assert orig.status_code == 200
+        assert orig.json()["applied"] is True
+        assert orig.json()["controller_stop_instance_id"] == "ctrl-orig"
+
+        # Fresh controller instance ('ctrl-fresh') tries generation 1 -> rejected.
+        fresh_g1 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "fresh gen 1",
+                "source": "controller",
+                "stop_id": "stop-fresh-1",
+                "stop_generation": 1,
+                "controller_id": "ctrl-fresh",
+            },
+            headers=OWNER,
+        )
+        assert fresh_g1.status_code == 200
+        assert fresh_g1.json()["applied"] is False
+        assert fresh_g1.json()["lineage_conflict"] is True
+
+        # Fresh controller instance ('ctrl-fresh') tries HIGHER generation 2 -> STILL rejected!
+        fresh_g2 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "fresh gen 2",
+                "source": "controller",
+                "stop_id": "stop-fresh-2",
+                "stop_generation": 2,
+                "controller_id": "ctrl-fresh",
+            },
+            headers=OWNER,
+        )
+        assert fresh_g2.status_code == 200
+        assert fresh_g2.json()["applied"] is False
+        assert fresh_g2.json()["lineage_conflict"] is True
+        st_held = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_held["controller_stop_id"] == "stop-orig-1"
+        assert st_held["controller_stop_generation"] == 1
+        assert st_held["controller_stop_instance_id"] == "ctrl-orig"
+
+        # Originating controller ('ctrl-orig') advancing to generation 2 succeeds cleanly.
+        orig_g2 = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "orig gen 2",
+                "source": "controller",
+                "stop_id": "stop-orig-2",
+                "stop_generation": 2,
+                "controller_id": "ctrl-orig",
+            },
+            headers=OWNER,
+        )
+        assert orig_g2.status_code == 200
+        assert orig_g2.json()["applied"] is True
+        assert orig_g2.json()["stop_id"] == "stop-orig-2"
+        assert orig_g2.json()["controller_stop_generation"] == 2
+
+        # Resume All passes controller_id='ctrl-orig' and succeeds when authorized.
+        res = client.post("/roundtable/resume-all", headers=OWNER)
+        assert res.status_code == 200
+        assert controller.authorize_requests[-1]["event"] == "resume_all"
+        assert controller.authorize_requests[-1]["controller_id"] == "ctrl-orig"
+        assert controller.authorize_requests[-1]["stop_id"] == "stop-orig-2"
+    finally:
+        controller.stop()
