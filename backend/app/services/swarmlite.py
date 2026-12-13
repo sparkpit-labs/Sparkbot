@@ -515,6 +515,17 @@ class LocalControllerHook:
                 "reason": "Local controller returned contradictory allow=true with stop_all/revoke",
             }
 
+        raw_stop_id = data.get("stop_id")
+        if raw_stop_id is not None and not isinstance(raw_stop_id, str):
+            return {
+                "allowed": False,
+                "reachable": True,
+                "revoke": False,
+                "stop_all": False,
+                "reason": "Local controller returned a non-string stop_id",
+            }
+        cleaned_stop_id = raw_stop_id.strip()[:128] if isinstance(raw_stop_id, str) and raw_stop_id.strip() else None
+
         reason = str(data.get("reason") or data.get("detail") or "").strip()
         if status_code == 200 and raw_allowed is True:
             return {
@@ -538,6 +549,7 @@ class LocalControllerHook:
             "reachable": True,
             "revoke": raw_revoke,
             "stop_all": raw_stop_all,
+            "stop_id": cleaned_stop_id if raw_stop_all else None,
             "reason": reason or f"Controller denied start (HTTP {status_code})",
         }
 

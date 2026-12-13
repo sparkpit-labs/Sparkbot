@@ -290,6 +290,7 @@ class RoundtableStore:
                     stopped_at TEXT,
                     controller_stop_held INTEGER NOT NULL DEFAULT 0,
                     controller_stop_id TEXT,
+                    controller_stop_url TEXT,
                     stop_seq INTEGER NOT NULL DEFAULT 0,
                     controller_enabled_set INTEGER NOT NULL DEFAULT 0,
                     controller_enabled INTEGER NOT NULL DEFAULT 0,
@@ -334,6 +335,7 @@ class RoundtableStore:
                 {
                     "controller_stop_held": "INTEGER NOT NULL DEFAULT 0",
                     "controller_stop_id": "TEXT",
+                    "controller_stop_url": "TEXT",
                     "stop_seq": "INTEGER NOT NULL DEFAULT 0",
                 },
             )
@@ -374,6 +376,7 @@ class RoundtableStore:
                 "stopped_at": None,
                 "controller_stop_held": False,
                 "controller_stop_id": None,
+                "controller_stop_url": None,
                 "stop_seq": 0,
                 "controller_enabled": env_controller_enabled(),
                 "controller_url": env_controller_url(),
@@ -387,6 +390,7 @@ class RoundtableStore:
             "stopped_at": row["stopped_at"],
             "controller_stop_held": bool(row["controller_stop_held"]),
             "controller_stop_id": row["controller_stop_id"],
+            "controller_stop_url": row["controller_stop_url"],
             "stop_seq": int(row["stop_seq"] or 0),
             "controller_enabled": bool(row["controller_enabled"]) if row["controller_enabled_set"] else env_controller_enabled(),
             "controller_url": row["controller_url"] if row["controller_url_set"] else env_controller_url(),
@@ -613,6 +617,7 @@ class RoundtableStore:
         requester: str | None = None,
         stop_id: str | None = None,
         revoke_seat_ids: list[str] | None = None,
+        inline: bool = False,
         expected_controller_url: str | None = None,
         expected_seat_id: str | None = None,
         expected_seat_key_hash: str | None = None,
@@ -650,6 +655,7 @@ class RoundtableStore:
         next_stop_seq = 0
         next_held = False
         next_stop_id: str | None = None
+        next_stop_url: str | None = None
         revoked_seat_ids: list[str] = []
         revoked_existing_logs: list[dict[str, Any]] = []
         revoked_precreate_logs: list[str] = []
@@ -668,16 +674,40 @@ class RoundtableStore:
                 ignored_stale_controller = True
             if seat_auth_error is None and not ignored_stale_controller:
                 next_stop_seq = int(state.get("stop_seq") or 0) + 1
-                if cleaned_source == "controller":
+                existing_hold = bool(state["stopped_all"] and state["controller_stop_held"])
+                if cleaned_source == "controller" and inline:
+                    if existing_hold:
+                        # A delayed inline denial must never overwrite an existing correlated hold.
+                        next_held = True
+                        next_stop_id = state["controller_stop_id"]
+                        next_stop_url = state["controller_stop_url"]
+                    elif cleaned_stop_id is not None:
+                        next_held = True
+                        next_stop_id = cleaned_stop_id
+                        next_stop_url = expected_controller_url or (
+                            state["controller_url"] if state["controller_enabled"] else None
+                        )
+                    else:
+                        # Uncorrelated inline stop activates Stop All without establishing a hold
+                        # under a synthetic stop_id that the controller never recorded.
+                        next_held = False
+                        next_stop_id = None
+                        next_stop_url = None
+                elif cleaned_source == "controller":
                     next_held = True
                     next_stop_id = cleaned_stop_id or f"stop_{secrets.token_hex(12)}"
-                elif state["stopped_all"] and state["controller_stop_held"]:
+                    next_stop_url = expected_controller_url or (
+                        state["controller_url"] if state["controller_enabled"] else None
+                    )
+                elif existing_hold:
                     # Ordinary owner Stop All must never downgrade an active controller-held stop.
                     next_held = True
                     next_stop_id = state["controller_stop_id"]
+                    next_stop_url = state["controller_stop_url"]
                 else:
                     next_held = False
                     next_stop_id = None
+                    next_stop_url = None
                 connection.execute(
                     """
                     UPDATE swarmlite_state
@@ -686,11 +716,12 @@ class RoundtableStore:
                         stopped_at = ?,
                         controller_stop_held = ?,
                         controller_stop_id = ?,
+                        controller_stop_url = ?,
                         stop_seq = ?,
                         updated_at = ?
                     WHERE id = 1
                     """,
-                    (cleaned_reason, now, int(next_held), next_stop_id, next_stop_seq, now),
+                    (cleaned_reason, now, int(next_held), next_stop_id, next_stop_url, next_stop_seq, now),
                 )
                 rooms = connection.execute("SELECT id, paused FROM roundtable_rooms").fetchall()
                 for room in rooms:
@@ -892,10 +923,29 @@ class RoundtableStore:
         expected_stop_id: str | None = None
         expected_stop_seq: int | None = None
         expected_controller_url: str | None = None
+        expected_stop_url: str | None = None
         if initial_state["stopped_all"] and initial_state["controller_stop_held"]:
             expected_stop_id = initial_state["controller_stop_id"]
             expected_stop_seq = int(initial_state.get("stop_seq") or 0)
+            expected_stop_url = initial_state.get("controller_stop_url")
             consulted_url = initial_state["controller_url"]
+            if expected_stop_url and (not initial_state["controller_enabled"] or consulted_url != expected_stop_url):
+                self._log_event(
+                    action_name="swarmlite.controller",
+                    decision_code="controller-resume-wrong-controller",
+                    message="Refused Resume All: controller-held Stop All is bound to the originating controller",
+                    allowed=False,
+                    payload={
+                        "event": "resume_all",
+                        "stop_id": expected_stop_id,
+                        "stop_seq": expected_stop_seq,
+                        "origin_controller_url": expected_stop_url,
+                        "current_controller_url": consulted_url,
+                    },
+                )
+                raise RoundtableLocked(
+                    "Controller-held Stop All is bound to the originating controller; restore that controller to authorize Resume All"
+                )
             if not initial_state["controller_enabled"] or not consulted_url:
                 self._log_event(
                     action_name="swarmlite.controller",
@@ -964,6 +1014,7 @@ class RoundtableStore:
                     and (
                         not current["controller_stop_held"]
                         or current["controller_stop_id"] != expected_stop_id
+                        or current.get("controller_stop_url") != expected_stop_url
                         or int(current.get("stop_seq") or 0) != expected_stop_seq
                         or not current["controller_enabled"]
                         or current["controller_url"] != expected_controller_url
@@ -1006,6 +1057,7 @@ class RoundtableStore:
                         stopped_at = NULL,
                         controller_stop_held = 0,
                         controller_stop_id = NULL,
+                        controller_stop_url = NULL,
                         updated_at = ?
                     WHERE id = 1
                     """,
@@ -1425,6 +1477,8 @@ class RoundtableStore:
                         reason=decision["reason"],
                         source="controller",
                         requester="controller",
+                        stop_id=decision.get("stop_id"),
+                        inline=True,
                         expected_controller_url=consulted_url,
                     )
                     if stop_res.get("applied", True):
@@ -2553,6 +2607,8 @@ class RoundtableStore:
                         reason=decision["reason"],
                         source="controller",
                         requester="controller",
+                        stop_id=decision.get("stop_id"),
+                        inline=True,
                         expected_controller_url=consulted_url,
                         expected_seat_id=seat["id"],
                         expected_seat_key_hash=key_hash,

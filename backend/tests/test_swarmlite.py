@@ -98,7 +98,7 @@ class LocalControllerStub:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
-    def start(self) -> str:
+    def start(self, port: int = 0) -> str:
         controller = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -153,11 +153,11 @@ class LocalControllerStub:
                 self.send_response(404)
                 self.end_headers()
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = self._server.server_address[1]
+        self._server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        bound_port = self._server.server_address[1]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
-        return f"http://127.0.0.1:{port}"
+        return f"http://127.0.0.1:{bound_port}"
 
     def stop(self) -> None:
         if self._server is not None:
@@ -1691,19 +1691,42 @@ def test_controller_held_stop_all_atomic_revoke_and_resume_hold(
         assert status_after_restart["controller_stop_id"] == "ctrl-stop-1"
 
         # 4. Unreachable controller keeps the hold closed (503).
+        orig_port = int(url.rsplit(":", 1)[1])
         controller.stop()
         unreach_resume = restarted.post("/roundtable/resume-all", headers=OWNER)
         assert unreach_resume.status_code == 503
         assert restarted.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is True
 
-        # 5. Once controller is reachable and authorizes resume, Resume All succeeds (200)
-        #    while the revoked seat remains permanently blocked (401).
-        controller2 = LocalControllerStub()
-        url2 = controller2.start()
+        # 5. Switching to a DIFFERENT replacement controller MUST NOT release the originating hold (423),
+        #    and the replacement controller must NEVER even be consulted.
+        replacement = LocalControllerStub()
+        replacement_url = replacement.start()
         try:
             assert restarted.patch(
                 "/roundtable/swarmlite/settings",
-                json={"controller_enabled": True, "controller_url": url2, "controller_timeout_ms": 5000},
+                json={"controller_enabled": True, "controller_url": replacement_url, "controller_timeout_ms": 5000},
+                headers=OWNER,
+            ).status_code == 200
+            wrong_ctrl_resume = restarted.post("/roundtable/resume-all", headers=OWNER)
+            assert wrong_ctrl_resume.status_code == 423
+            assert replacement.authorize_requests == []
+            st_bound = restarted.get("/roundtable/swarmlite/status", headers=OWNER).json()
+            assert st_bound["stopped_all"] is True
+            assert st_bound["controller_stop_held"] is True
+            assert st_bound["controller_stop_id"] == "ctrl-stop-1"
+            assert st_bound["controller_stop_url"] == url
+        finally:
+            replacement.stop()
+
+        # 6. Restoring the originating controller URL and authorizing resume succeeds (200)
+        #    while the revoked seat remains permanently blocked (401).
+        controller_restored = LocalControllerStub()
+        restored_url = controller_restored.start(port=orig_port)
+        assert restored_url == url
+        try:
+            assert restarted.patch(
+                "/roundtable/swarmlite/settings",
+                json={"controller_enabled": True, "controller_url": restored_url, "controller_timeout_ms": 5000},
                 headers=OWNER,
             ).status_code == 200
             ok_resume = restarted.post("/roundtable/resume-all", headers=OWNER)
@@ -1711,9 +1734,10 @@ def test_controller_held_stop_all_atomic_revoke_and_resume_hold(
             assert ok_resume.json()["stopped_all"] is False
             assert ok_resume.json()["controller_stop_held"] is False
             assert ok_resume.json()["controller_stop_id"] is None
+            assert ok_resume.json()["controller_stop_url"] is None
             assert restarted.get("/roundtable/seat/me", headers=seat_headers(existing)).status_code == 401
         finally:
-            controller2.stop()
+            controller_restored.stop()
     finally:
         controller.stop()
 
@@ -1779,5 +1803,89 @@ def test_newer_stop_all_during_resume_authorization_blocks_delayed_approval(
         assert fresh_resume.status_code == 200
         assert fresh_resume.json()["stopped_all"] is False
         assert fresh_resume.json()["controller_stop_held"] is False
+    finally:
+        controller.stop()
+
+
+def test_late_inline_denial_preserves_correlated_controller_stop_id(
+    client: TestClient,
+) -> None:
+    """A delayed inline denial (with or without stop_id) must never replace an active
+    correlated controller-held stop ID, and an uncorrelated inline denial without an
+    existing hold must not invent a synthetic hold ID."""
+    room = make_room(client, "Inline Stop Preserve")
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        assert client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_enabled": True, "controller_url": url, "controller_timeout_ms": 5000},
+            headers=OWNER,
+        ).status_code == 200
+
+        # 1. Uncorrelated inline denial when no hold is active stops agents without inventing a hold ID.
+        controller.allow = False
+        controller.stop_all = True
+        controller.reason = "uncorrelated inline stop"
+        resp_uncorr = client.post(
+            f"/roundtable/rooms/{room['id']}/seats",
+            json={"display_name": "Uncorr", "slug": "uncorr"},
+            headers=OWNER,
+        )
+        assert resp_uncorr.status_code == 423
+        st_uncorr = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_uncorr["stopped_all"] is True
+        assert st_uncorr["controller_stop_held"] is False
+        assert st_uncorr["controller_stop_id"] is None
+        assert client.post("/roundtable/resume-all", headers=OWNER).status_code == 200
+
+        # 2. Delayed inline denial arriving AFTER a correlated controller Stop All must preserve the active stop ID.
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _delay_inline(payload: dict[str, Any]) -> None:
+            if payload.get("event") == "seat_start" and payload.get("slug") == "inflight":
+                entered.set()
+                release.wait(timeout=10)
+
+        controller.allow = False
+        controller.stop_all = True
+        controller.reason = "delayed inline halt"
+        controller.on_authorize = _delay_inline
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            seat_fut = pool.submit(
+                client.post,
+                f"/roundtable/rooms/{room['id']}/seats",
+                json={"display_name": "Inflight", "slug": "inflight"},
+                headers=OWNER,
+            )
+            assert entered.wait(timeout=5)
+            ctrl_stop = client.post(
+                "/roundtable/swarmlite/stop-all",
+                json={"reason": "correlated stop", "source": "controller", "stop_id": "ctrl-corr-1"},
+                headers=OWNER,
+            )
+            assert ctrl_stop.status_code == 200
+            assert ctrl_stop.json()["stop_id"] == "ctrl-corr-1"
+            release.set()
+            seat_resp = seat_fut.result(timeout=10)
+
+        assert seat_resp.status_code == 423
+        st_after = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_after["stopped_all"] is True
+        assert st_after["controller_stop_held"] is True
+        assert st_after["controller_stop_id"] == "ctrl-corr-1"
+        assert st_after["controller_stop_url"] == url
+
+        # 3. Controller authorizes resume for ctrl-corr-1 cleanly.
+        controller.on_authorize = None
+        controller.allow = True
+        controller.stop_all = False
+        res_ok = client.post("/roundtable/resume-all", headers=OWNER)
+        assert res_ok.status_code == 200
+        assert res_ok.json()["stopped_all"] is False
     finally:
         controller.stop()
