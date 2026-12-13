@@ -55,6 +55,7 @@ DEFAULT_JOBS_PER_HOUR = 12
 SEAT_KEY_PREFIX = "rts_"
 MENTION = re.compile(r"(?<![\w@])@([a-z0-9][a-z0-9-]{1,30})(?![\w-])")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}$")
+SEAT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 RESERVED_SLUGS = {"all", "owner", "system", "everyone", "here"}
 _UNCHANGED = object()
 
@@ -293,6 +294,14 @@ class RoundtableStore:
                     controller_url TEXT,
                     controller_timeout_ms INTEGER,
                     updated_at TEXT NOT NULL
+                );
+
+                -- Seat IDs revoked before their seat was created. A seat with one of
+                -- these IDs can never be created (checked inside the create transaction).
+                CREATE TABLE IF NOT EXISTS swarmlite_revoked_seat_ids (
+                    seat_id TEXT PRIMARY KEY,
+                    reason TEXT,
+                    revoked_at TEXT NOT NULL
                 );
                 """
             )
@@ -788,6 +797,12 @@ class RoundtableStore:
         seat_auth_error: Exception | None = None
         row = None
         cancelled = 0
+        revoked_before_create = False
+        already_revoked = False
+        if seat_id is not None:
+            seat_id = seat_id.strip()
+            if seat_id and not SEAT_ID.match(seat_id):
+                raise RoundtableError("seat_id must be 1-64 letters, digits, '_' or '-'")
         with self._tx() as connection:
             if seat_id:
                 row = connection.execute("SELECT * FROM roundtable_seats WHERE id = ?", (seat_id,)).fetchone()
@@ -810,19 +825,40 @@ class RoundtableStore:
                 state = self._read_swarmlite_state(connection)
                 if not state["controller_enabled"] or state["controller_url"] != expected_controller_url:
                     ignored_stale_controller = True
-            if seat_auth_error is None and not ignored_stale_controller:
+            if (
+                seat_auth_error is None
+                and not ignored_stale_controller
+                and row is None
+                and seat_id
+                and expected_seat_key_hash is None
+            ):
+                # Authorized revoke of a seat ID that does not exist (yet): durably record it so
+                # a pending creation with this ID is refused inside its own transaction.
+                inserted = connection.execute(
+                    "INSERT OR IGNORE INTO swarmlite_revoked_seat_ids (seat_id, reason, revoked_at) VALUES (?, ?, ?)",
+                    (seat_id, cleaned_reason, now),
+                ).rowcount
+                revoked_before_create = True
+                already_revoked = inserted == 0
+            elif seat_auth_error is None and not ignored_stale_controller:
                 if row is None:
                     raise RoundtableNotFound("Seat not found")
 
-                # Rotate key hash to an unrecoverable random value and mark revoked + disabled.
+                already_revoked = row["revoked_at"] is not None
                 connection.execute(
-                    """
-                    UPDATE roundtable_seats
-                    SET enabled = 0, revoked_at = ?, key_hash = ?
-                    WHERE id = ?
-                    """,
-                    (now, _hash(secrets.token_urlsafe(32)), row["id"]),
+                    "INSERT OR IGNORE INTO swarmlite_revoked_seat_ids (seat_id, reason, revoked_at) VALUES (?, ?, ?)",
+                    (row["id"], cleaned_reason, row["revoked_at"] or now),
                 )
+                if not already_revoked:
+                    # Rotate key hash to an unrecoverable random value and mark revoked + disabled.
+                    connection.execute(
+                        """
+                        UPDATE roundtable_seats
+                        SET enabled = 0, revoked_at = ?, key_hash = ?
+                        WHERE id = ?
+                        """,
+                        (now, _hash(secrets.token_urlsafe(32)), row["id"]),
+                    )
                 cancelled = connection.execute(
                     """
                     UPDATE roundtable_jobs
@@ -831,15 +867,16 @@ class RoundtableStore:
                     """,
                     (now, row["id"]),
                 ).rowcount
-                self._insert_message(
-                    connection,
-                    row["room_id"],
-                    "system",
-                    None,
-                    "Roundtable",
-                    f"@{row['slug']} was revoked ({cleaned_reason}). Cancelled {cancelled} open job(s).",
-                    None,
-                )
+                if not already_revoked:
+                    self._insert_message(
+                        connection,
+                        row["room_id"],
+                        "system",
+                        None,
+                        "Roundtable",
+                        f"@{row['slug']} was revoked ({cleaned_reason}). Cancelled {cancelled} open job(s).",
+                        None,
+                    )
 
         if seat_auth_error is not None:
             raise seat_auth_error
@@ -859,23 +896,47 @@ class RoundtableStore:
                 "cancelled_jobs": 0,
             }
 
-        self._log_event(
-            action_name="swarmlite.revoke",
-            decision_code="agent-revoked",
-            message=f"Revoked agent @{row['slug']} ({cleaned_reason})",
-            allowed=False,
-            payload={
-                "room_id": row["room_id"],
-                "seat_id": row["id"],
-                "slug": row["slug"],
+        if revoked_before_create:
+            if not already_revoked:
+                self._log_event(
+                    action_name="swarmlite.revoke",
+                    decision_code="agent-revoked-before-create",
+                    message=f"Revoked seat ID {seat_id} before creation ({cleaned_reason}); it can no longer be created",
+                    allowed=False,
+                    payload={"seat_id": seat_id, "reason": cleaned_reason},
+                )
+            return {
+                "seat": None,
+                "seat_id": seat_id,
+                "applied": True,
+                "revoked": True,
+                "already_revoked": already_revoked,
+                "seat_exists": False,
                 "reason": cleaned_reason,
-                "cancelled_jobs": cancelled,
-            },
-        )
+                "cancelled_jobs": 0,
+            }
+
+        if not already_revoked:
+            self._log_event(
+                action_name="swarmlite.revoke",
+                decision_code="agent-revoked",
+                message=f"Revoked agent @{row['slug']} ({cleaned_reason})",
+                allowed=False,
+                payload={
+                    "room_id": row["room_id"],
+                    "seat_id": row["id"],
+                    "slug": row["slug"],
+                    "reason": cleaned_reason,
+                    "cancelled_jobs": cancelled,
+                },
+            )
         return {
             "seat": self.get_seat(row["room_id"], row["id"]),
+            "seat_id": row["id"],
             "applied": True,
             "revoked": True,
+            "already_revoked": already_revoked,
+            "seat_exists": True,
             "reason": cleaned_reason,
             "cancelled_jobs": cancelled,
         }
@@ -1041,6 +1102,9 @@ class RoundtableStore:
             )
             raise RoundtableConflict(message)
 
+        # Allocate the immutable seat ID before authorization so the controller can bind its
+        # decision to this exact seat and revoke it even before creation completes.
+        seat_id = new_id()
         authorized_controller_url: str | None = None
         if state["controller_enabled"]:
             consulted_url = state["controller_url"]
@@ -1067,6 +1131,7 @@ class RoundtableStore:
             decision = hook.authorize_start(
                 {
                     "event": "seat_start",
+                    "seat_id": seat_id,
                     "room_id": room_id,
                     "slug": slug,
                     "display_name": display_name,
@@ -1107,7 +1172,6 @@ class RoundtableStore:
                 raise RoundtableForbidden(f"Controller denied agent start: {decision['reason']}")
             authorized_controller_url = consulted_url
 
-        seat_id = new_id()
         secret = secrets.token_urlsafe(32)
         expired_tx: list[dict[str, Any]] = []
         tx_error: Exception | None = None
@@ -1128,6 +1192,17 @@ class RoundtableStore:
                         "message": f"Refused spawning @{slug}: Stop All is active",
                         "allowed": False,
                         "payload": {"room_id": room_id, "slug": slug, "reason": "stop_all"},
+                    }
+                elif connection.execute(
+                    "SELECT 1 FROM swarmlite_revoked_seat_ids WHERE seat_id = ?", (seat_id,)
+                ).fetchone() is not None:
+                    tx_error = RoundtableForbidden("Agent start was revoked by the controller before creation completed")
+                    refusal_event = {
+                        "action_name": "swarmlite.spawn",
+                        "decision_code": "spawn-refused",
+                        "message": f"Refused spawning @{slug}: seat ID was revoked before creation completed",
+                        "allowed": False,
+                        "payload": {"room_id": room_id, "slug": slug, "seat_id": seat_id, "reason": "revoked_before_create"},
                     }
                 elif state_tx["controller_enabled"] and state_tx["controller_url"] != authorized_controller_url:
                     tx_error = RoundtableConflict("Controller settings changed during authorization; retry adding the agent")

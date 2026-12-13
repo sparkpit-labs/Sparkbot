@@ -43,7 +43,8 @@ Seat routes (Bearer seat key):
 
 The optional controller hook is off by default, never follows HTTP redirects, never uses system proxies, and verifies that the target hostname and every resolved IP address remain strictly on loopback (`127.0.0.1`, `localhost`, `::1`). Invalid or unreachable destinations fail closed.
 
-- **Start check (Sparkbot -> Controller):** `POST <controller_url>/authorize` with JSON including `event` (`seat_start` or `job_start`), `room_id`, `slug`, `display_name`, `role`, and `requester`.
+- **Start check (Sparkbot -> Controller):** `POST <controller_url>/authorize` with JSON including `event` (`seat_start` or `job_start`), `seat_id`, `room_id`, `slug`, `display_name`, `role`, and `requester`.
+  - On `seat_start`, `seat_id` is the immutable ID allocated for the seat *before* authorization; if the start is allowed and creation completes, the new seat has exactly this ID. Controllers can bind their decision to it.
   - Return HTTP `200` with `{"allow": true}` to permit the start.
   - Denial (`{"allow": false, "reason": "..."}` or non-200), redirect (`3xx`), or no response/timeout refuses the start without affecting normal local chat.
   - Returning `{"allow": false, "revoke": true, "reason": "..."}` on `job_start` immediately revokes that seat; returning `{"allow": false, "stop_all": true, "reason": "..."}` activates global Stop All.
@@ -52,4 +53,6 @@ The optional controller hook is off by default, never follows HTTP redirects, ne
   - Per-agent stops (switch-off, removal, or expiry) send `{"event": "agent_stop", "scope": "agent", "reason": "switched_off" | "removed" | "expired", "room_id": ..., "seat_id": ..., "slug": ..., "role": ..., "cancelled_jobs": ...}`.
 - **Controller-initiated controls (Controller -> Sparkbot):**
   - Revoke a seat: `POST /roundtable/swarmlite/revoke`
+    - With `{"seat_id": "..."}` for a seat that exists, the seat is revoked (`"seat_exists": true`).
+    - With a `seat_id` that does not exist yet (for example, a `seat_start` still in progress), Sparkbot durably records the ID and returns `200` with `"revoked": true, "seat_exists": false`. A seat with that ID can then never be created: the record is checked in the same database transaction as seat creation. Repeating the revoke is safe.
   - Activate Stop All: `POST /roundtable/swarmlite/stop-all` (or `POST /roundtable/stop-all` with `{"source": "controller", "reason": "..."}`)
