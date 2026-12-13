@@ -1591,6 +1591,8 @@ def test_v5_fix1_polling_key_rotation_blocks_denial_stop_all_and_revoke(
 
         # 4. Direct owner/controller Stop All and revoke endpoints continue to work normally.
         controller.on_authorize = None
+        controller.allow = True
+        controller.stop_all = False
         assert client.post(
             "/roundtable/swarmlite/stop-all",
             json={"reason": "direct stop", "source": "controller"},
@@ -1604,5 +1606,178 @@ def test_v5_fix1_polling_key_rotation_blocks_denial_stop_all_and_revoke(
             headers=OWNER,
         ).status_code == 200
         assert client.get("/roundtable/seat/me", headers=seat_headers(latest_seat["seat"])).status_code == 401
+    finally:
+        controller.stop()
+
+
+def test_controller_held_stop_all_atomic_revoke_and_resume_hold(
+    client: TestClient, data_dir: Path
+) -> None:
+    """Controller-held Stop All commits stop + exact-ID revocations (including in-flight
+    seat IDs) in one transaction, keeps ordinary owner Stop All reversible, and holds
+    Resume All closed until the local controller authorizes clearing that exact stop."""
+    room = make_room(client, "Controller Stop Hold")
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        assert client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_enabled": True, "controller_url": url, "controller_timeout_ms": 5000},
+            headers=OWNER,
+        ).status_code == 200
+        existing = make_seat(client, room["id"], "existing", "Existing")
+
+        # 1. Ordinary owner Stop All stays reversible without consulting the controller.
+        auth_before = len(controller.authorize_requests)
+        owner_stop = client.post("/roundtable/stop-all", json={"reason": "owner pause"}, headers=OWNER)
+        assert owner_stop.status_code == 200
+        assert owner_stop.json()["controller_stop_held"] is False
+        assert owner_stop.json()["stop_id"] is None
+        controller.allow = False  # Controller would deny if consulted, but owner Stop All is reversible.
+        owner_resume = client.post("/roundtable/resume-all", headers=OWNER)
+        assert owner_resume.status_code == 200
+        assert owner_resume.json()["stopped_all"] is False
+        assert len(controller.authorize_requests) == auth_before
+        assert client.get("/roundtable/seat/me", headers=seat_headers(existing)).status_code == 200
+        controller.allow = True
+
+        # 2. Controller-held Stop All commits stop + exact-ID revocations (existing + in-flight).
+        inflight_id = "inflight_stop_seat_01"
+        ctrl_stop = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "controller retire all",
+                "source": "controller",
+                "stop_id": "ctrl-stop-1",
+                "revoke_seat_ids": [existing["id"], inflight_id],
+            },
+            headers=OWNER,
+        )
+        assert ctrl_stop.status_code == 200
+        body = ctrl_stop.json()
+        assert body["stopped_all"] is True
+        assert body["controller_stop_held"] is True
+        assert body["stop_id"] == "ctrl-stop-1"
+        assert body["revoked_seat_ids"] == [existing["id"], inflight_id]
+        # Existing seat is already revoked in the same transaction; in-flight ID is tombstoned.
+        assert client.get("/roundtable/seat/me", headers=seat_headers(existing)).status_code == 401
+        recheck_inflight = client.post(
+            "/roundtable/swarmlite/revoke",
+            json={"seat_id": inflight_id, "reason": "confirm tombstone"},
+            headers=OWNER,
+        )
+        assert recheck_inflight.status_code == 200
+        assert recheck_inflight.json()["already_revoked"] is True
+        assert recheck_inflight.json()["seat_exists"] is False
+
+        # Ordinary owner Stop All on top of a controller-held stop must NOT clear the hold.
+        owner_overlay = client.post("/roundtable/stop-all", json={"reason": "owner overlay"}, headers=OWNER)
+        assert owner_overlay.status_code == 200
+        assert owner_overlay.json()["controller_stop_held"] is True
+        assert owner_overlay.json()["stop_id"] == "ctrl-stop-1"
+
+        # 3. Controller denial holds Resume All blocked (423) and survives backend restart.
+        controller.allow = False
+        controller.reason = "retirements still pending"
+        denied_resume = client.post("/roundtable/resume-all", headers=OWNER)
+        assert denied_resume.status_code == 423
+        assert controller.authorize_requests[-1]["event"] == "resume_all"
+        assert controller.authorize_requests[-1]["stop_id"] == "ctrl-stop-1"
+
+        restarted = TestClient(app, base_url=BASE)
+        status_after_restart = restarted.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert status_after_restart["stopped_all"] is True
+        assert status_after_restart["controller_stop_held"] is True
+        assert status_after_restart["controller_stop_id"] == "ctrl-stop-1"
+
+        # 4. Unreachable controller keeps the hold closed (503).
+        controller.stop()
+        unreach_resume = restarted.post("/roundtable/resume-all", headers=OWNER)
+        assert unreach_resume.status_code == 503
+        assert restarted.get("/roundtable/swarmlite/status", headers=OWNER).json()["stopped_all"] is True
+
+        # 5. Once controller is reachable and authorizes resume, Resume All succeeds (200)
+        #    while the revoked seat remains permanently blocked (401).
+        controller2 = LocalControllerStub()
+        url2 = controller2.start()
+        try:
+            assert restarted.patch(
+                "/roundtable/swarmlite/settings",
+                json={"controller_enabled": True, "controller_url": url2, "controller_timeout_ms": 5000},
+                headers=OWNER,
+            ).status_code == 200
+            ok_resume = restarted.post("/roundtable/resume-all", headers=OWNER)
+            assert ok_resume.status_code == 200
+            assert ok_resume.json()["stopped_all"] is False
+            assert ok_resume.json()["controller_stop_held"] is False
+            assert ok_resume.json()["controller_stop_id"] is None
+            assert restarted.get("/roundtable/seat/me", headers=seat_headers(existing)).status_code == 401
+        finally:
+            controller2.stop()
+    finally:
+        controller.stop()
+
+
+def test_newer_stop_all_during_resume_authorization_blocks_delayed_approval(
+    client: TestClient,
+) -> None:
+    """If a newer Stop All arrives while Resume All authorization is in flight, the delayed
+    approval for the old stop_id must NOT clear the newer Stop All."""
+    room = make_room(client, "Resume Stop Race")
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        assert client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_enabled": True, "controller_url": url, "controller_timeout_ms": 5000},
+            headers=OWNER,
+        ).status_code == 200
+        first = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={"reason": "first stop", "source": "controller", "stop_id": "stop-race-1"},
+            headers=OWNER,
+        )
+        assert first.status_code == 200
+        assert first.json()["stop_id"] == "stop-race-1"
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _hold_resume(payload: dict[str, Any]) -> None:
+            if payload.get("event") == "resume_all" and payload.get("stop_id") == "stop-race-1":
+                entered.set()
+                release.wait(timeout=10)
+
+        controller.on_authorize = _hold_resume
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            resume_future = pool.submit(client.post, "/roundtable/resume-all", headers=OWNER)
+            assert entered.wait(timeout=5)
+            # Newer controller Stop All arrives while resume for stop-race-1 is waiting.
+            second = client.post(
+                "/roundtable/swarmlite/stop-all",
+                json={"reason": "second stop", "source": "controller", "stop_id": "stop-race-2"},
+                headers=OWNER,
+            )
+            assert second.status_code == 200
+            assert second.json()["stop_id"] == "stop-race-2"
+            release.set()
+            delayed_resume = resume_future.result(timeout=10)
+
+        assert delayed_resume.status_code == 423
+        status_now = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert status_now["stopped_all"] is True
+        assert status_now["controller_stop_held"] is True
+        assert status_now["controller_stop_id"] == "stop-race-2"
+        assert client.get(f"/roundtable/rooms/{room['id']}", headers=OWNER).json()["paused"] is True
+
+        # A fresh Resume All targeting stop-race-2 now succeeds cleanly.
+        controller.on_authorize = None
+        fresh_resume = client.post("/roundtable/resume-all", headers=OWNER)
+        assert fresh_resume.status_code == 200
+        assert fresh_resume.json()["stopped_all"] is False
+        assert fresh_resume.json()["controller_stop_held"] is False
     finally:
         controller.stop()
