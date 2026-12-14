@@ -2349,3 +2349,173 @@ def test_delayed_authorization_cannot_roll_back_enrollment_on_seat_start_or_job_
         assert client.get("/roundtable/seat/me", headers=seat_headers(newest_seat)).status_code == 401
     finally:
         controller.stop()
+
+
+def test_controller_disable_reenable_fences_delayed_seat_job_and_resume_approvals(
+    client: TestClient, data_dir: Path
+) -> None:
+    """Disabling and re-enabling the controller at the same URL advances controller_enrollment_seq
+    (while same-value settings writes leave it unchanged), fencing delayed seat_start, job_start,
+    and resume_all replies without clearing any unresolved hold."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    room = make_room(client, "Disable Reenable Fence")
+    controller = LocalControllerStub()
+    url = controller.start()
+    try:
+        assert client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_enabled": True, "controller_url": url, "controller_timeout_ms": 5000},
+            headers=OWNER,
+        ).status_code == 200
+
+        # Enroll ctrl-old via an initial seat, and verify same-value settings write keeps revision unchanged.
+        controller.controller_id = "ctrl-old"
+        worker_seat = make_seat(client, room["id"], "fence-worker", "Fence Worker")
+        st_before = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_before["controller_enrolled_instance_id"] == "ctrl-old"
+        rev0 = st_before["controller_enrollment_seq"]
+
+        same_write = client.patch(
+            "/roundtable/swarmlite/settings",
+            json={"controller_enabled": True, "controller_url": url, "controller_timeout_ms": 4000},
+            headers=OWNER,
+        )
+        assert same_write.status_code == 200
+        assert same_write.json()["controller_enrollment_seq"] == rev0
+
+        # 1. Pause a real seat_start approval, disable + re-enable at the SAME URL, then release old reply
+        #    before any fresh admission occurs -> must fail closed with HTTP 409.
+        seat_captured = threading.Event()
+        seat_release = threading.Event()
+
+        def _delay_seat(payload: dict[str, Any]) -> None:
+            if payload.get("event") == "seat_start" and payload.get("slug") == "before-disable":
+                seat_captured.set()
+                seat_release.wait(timeout=10)
+
+        controller.on_authorize = _delay_seat
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            late_seat_fut = pool.submit(
+                client.post,
+                f"/roundtable/rooms/{room['id']}/seats",
+                json={"display_name": "Before Disable", "slug": "before-disable"},
+                headers=OWNER,
+            )
+            assert seat_captured.wait(timeout=5)
+            controller.on_authorize = None
+            assert client.patch(
+                "/roundtable/swarmlite/settings",
+                json={"controller_enabled": False},
+                headers=OWNER,
+            ).status_code == 200
+            st_off = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+            assert st_off["controller_enrollment_seq"] == rev0 + 1
+            assert client.patch(
+                "/roundtable/swarmlite/settings",
+                json={"controller_enabled": True, "controller_url": url},
+                headers=OWNER,
+            ).status_code == 200
+            st_on = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+            assert st_on["controller_enrollment_seq"] == rev0 + 2
+            assert st_on["controller_enrolled_instance_id"] == "ctrl-old"
+
+            controller.raw_authorize_body = {"allow": True, "reason": "ok", "controller_id": "ctrl-old"}
+            seat_release.set()
+            late_seat_resp = late_seat_fut.result(timeout=10)
+            controller.raw_authorize_body = None
+
+        assert late_seat_resp.status_code == 409
+        seats_now = client.get(f"/roundtable/rooms/{room['id']}", headers=OWNER).json()["seats"]
+        assert not any(s["slug"] == "before-disable" for s in seats_now)
+
+        # 2. Pause a real job_start approval, disable + re-enable at the SAME URL, then release old reply
+        #    -> must return HTTP 204 and leave the job pending.
+        client.post(f"/roundtable/rooms/{room['id']}/messages", json={"content": "@fence-worker run"}, headers=OWNER)
+        job_captured = threading.Event()
+        job_release = threading.Event()
+
+        def _delay_job(payload: dict[str, Any]) -> None:
+            if payload.get("event") == "job_start" and payload.get("seat_id") == worker_seat["id"]:
+                job_captured.set()
+                job_release.wait(timeout=10)
+
+        controller.on_authorize = _delay_job
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            late_job_fut = pool.submit(
+                client.get,
+                "/roundtable/seat/jobs/next",
+                headers=seat_headers(worker_seat),
+            )
+            assert job_captured.wait(timeout=5)
+            controller.on_authorize = None
+            assert client.patch("/roundtable/swarmlite/settings", json={"controller_enabled": False}, headers=OWNER).status_code == 200
+            assert client.patch("/roundtable/swarmlite/settings", json={"controller_enabled": True}, headers=OWNER).status_code == 200
+            controller.raw_authorize_body = {"allow": True, "reason": "ok", "controller_id": "ctrl-old"}
+            job_release.set()
+            late_job_resp = late_job_fut.result(timeout=10)
+            controller.raw_authorize_body = None
+
+        assert late_job_resp.status_code == 204
+        with sqlite3.connect(data_dir / "sparkbot_public.sqlite3") as db:
+            statuses = [r[0] for r in db.execute("SELECT status FROM roundtable_jobs WHERE seat_id = ?", (worker_seat["id"],)).fetchall()]
+        assert statuses == ["pending"]
+
+        # 3. Fresh approval under replacement controller ('ctrl-fresh') succeeds for both seat and job,
+        #    and its first Retire-All is acknowledged, stops Sparkbot, and durably revokes its seat.
+        controller.controller_id = "ctrl-fresh"
+        fresh_seat = make_seat(client, room["id"], "fresh-after-cycle", "Fresh After Cycle")
+        assert client.get("/roundtable/swarmlite/status", headers=OWNER).json()["controller_enrolled_instance_id"] == "ctrl-fresh"
+        assert client.get("/roundtable/seat/jobs/next", headers=seat_headers(worker_seat)).status_code == 200
+
+        fresh_stop = client.post(
+            "/roundtable/swarmlite/stop-all",
+            json={
+                "reason": "fresh first retire",
+                "source": "controller",
+                "stop_id": "fresh-cycle-s1",
+                "stop_generation": 1,
+                "controller_id": "ctrl-fresh",
+                "revoke_seat_ids": [fresh_seat["id"]],
+            },
+            headers=OWNER,
+        )
+        assert fresh_stop.status_code == 200
+        assert fresh_stop.json()["applied"] is True
+        assert fresh_stop.json()["stopped_all"] is True
+        assert client.get("/roundtable/seat/me", headers=seat_headers(fresh_seat)).status_code == 401
+
+        # 4. Disable + re-enable while a Resume All approval is in flight preserves the unresolved hold
+        #    and rejects the delayed Resume All approval (HTTP 423).
+        res_captured = threading.Event()
+        res_release = threading.Event()
+
+        def _delay_resume(payload: dict[str, Any]) -> None:
+            if payload.get("event") == "resume_all":
+                res_captured.set()
+                res_release.wait(timeout=10)
+
+        controller.on_authorize = _delay_resume
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            late_res_fut = pool.submit(client.post, "/roundtable/resume-all", headers=OWNER)
+            assert res_captured.wait(timeout=5)
+            controller.on_authorize = None
+            assert client.patch("/roundtable/swarmlite/settings", json={"controller_enabled": False}, headers=OWNER).status_code == 200
+            assert client.patch("/roundtable/swarmlite/settings", json={"controller_enabled": True}, headers=OWNER).status_code == 200
+            res_release.set()
+            late_res = late_res_fut.result(timeout=10)
+
+        assert late_res.status_code == 423
+        st_held = client.get("/roundtable/swarmlite/status", headers=OWNER).json()
+        assert st_held["stopped_all"] is True
+        assert st_held["controller_stop_held"] is True
+        assert st_held["controller_stop_id"] == "fresh-cycle-s1"
+        assert st_held["controller_stop_instance_id"] == "ctrl-fresh"
+
+        # A fresh Resume All after the enable cycle succeeds cleanly while revoked seat stays 401.
+        fresh_res = client.post("/roundtable/resume-all", headers=OWNER)
+        assert fresh_res.status_code == 200
+        assert fresh_res.json()["stopped_all"] is False
+        assert client.get("/roundtable/seat/me", headers=seat_headers(fresh_seat)).status_code == 401
+    finally:
+        controller.stop()

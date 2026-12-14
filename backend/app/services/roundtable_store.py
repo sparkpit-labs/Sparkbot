@@ -736,7 +736,9 @@ class RoundtableStore:
                     (default_ttl_seconds, now),
                 )
 
-            next_url = current["controller_url"]
+            prev_url = current["controller_url"]
+            prev_enabled = bool(current["controller_enabled"])
+            next_url = prev_url
             if controller_url is not _UNCHANGED:
                 if controller_url is None or not str(controller_url).strip():
                     next_url = None
@@ -745,32 +747,49 @@ class RoundtableStore:
                         next_url = validate_local_controller_url(str(controller_url))
                     except SwarmliteError as error:
                         raise RoundtableError(str(error)) from error
+
+            next_enabled = prev_enabled
+            if controller_enabled is not _UNCHANGED:
+                next_enabled = bool(controller_enabled)
+                if next_enabled and not next_url:
+                    raise RoundtableError("A local loopback controller_url is required to enable the controller hook")
+
+            if controller_url is not _UNCHANGED:
                 connection.execute(
                     "UPDATE swarmlite_state SET controller_url_set = 1, controller_url = ?, updated_at = ? WHERE id = 1",
                     (next_url, now),
                 )
-                if next_url != current["controller_url"] and not current["controller_stop_held"]:
-                    connection.execute(
-                        """
-                        UPDATE swarmlite_state
-                        SET controller_enrolled_url = NULL,
-                            controller_enrolled_instance_id = NULL,
-                            controller_enrollment_seq = controller_enrollment_seq + 1,
-                            controller_last_stop_url = NULL,
-                            controller_last_stop_generation = NULL,
-                            updated_at = ?
-                        WHERE id = 1
-                        """,
-                        (now,),
-                    )
 
             if controller_enabled is not _UNCHANGED:
-                enabled_bool = bool(controller_enabled)
-                if enabled_bool and not next_url:
-                    raise RoundtableError("A local loopback controller_url is required to enable the controller hook")
                 connection.execute(
                     "UPDATE swarmlite_state SET controller_enabled_set = 1, controller_enabled = ?, updated_at = ? WHERE id = 1",
-                    (int(enabled_bool), now),
+                    (int(next_enabled), now),
+                )
+
+            url_changed = next_url != prev_url
+            enabled_changed = next_enabled != prev_enabled
+            if url_changed and not current["controller_stop_held"]:
+                connection.execute(
+                    """
+                    UPDATE swarmlite_state
+                    SET controller_enrolled_url = NULL,
+                        controller_enrolled_instance_id = NULL,
+                        controller_last_stop_url = NULL,
+                        controller_last_stop_generation = NULL,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (now,),
+                )
+            if url_changed or enabled_changed:
+                connection.execute(
+                    """
+                    UPDATE swarmlite_state
+                    SET controller_enrollment_seq = controller_enrollment_seq + 1,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (now,),
                 )
 
             if controller_timeout_ms is not _UNCHANGED:
@@ -1296,12 +1315,14 @@ class RoundtableStore:
         controller_authorized = False
         expected_stop_id: str | None = None
         expected_stop_seq: int | None = None
+        expected_enrollment_seq: int | None = None
         expected_controller_url: str | None = None
         expected_stop_url: str | None = None
         expected_stop_instance: str | None = None
         if initial_state["stopped_all"] and initial_state["controller_stop_held"]:
             expected_stop_id = initial_state["controller_stop_id"]
             expected_stop_seq = int(initial_state.get("stop_seq") or 0)
+            expected_enrollment_seq = int(initial_state.get("controller_enrollment_seq") or 0)
             expected_stop_url = initial_state.get("controller_stop_url")
             expected_stop_instance = initial_state.get("controller_stop_instance_id")
             consulted_url = initial_state["controller_url"]
@@ -1408,6 +1429,7 @@ class RoundtableStore:
                         or current.get("controller_stop_url") != expected_stop_url
                         or current.get("controller_stop_instance_id") != expected_stop_instance
                         or int(current.get("stop_seq") or 0) != expected_stop_seq
+                        or int(current.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
                         or not current["controller_enabled"]
                         or current["controller_url"] != expected_controller_url
                     )
@@ -1424,6 +1446,8 @@ class RoundtableStore:
                             "current_stop_id": current["controller_stop_id"],
                             "expected_stop_seq": expected_stop_seq,
                             "current_stop_seq": int(current.get("stop_seq") or 0),
+                            "expected_enrollment_seq": expected_enrollment_seq,
+                            "current_enrollment_seq": int(current.get("controller_enrollment_seq") or 0),
                         },
                     }
             elif current["stopped_all"] and current["controller_stop_held"]:
@@ -1946,8 +1970,9 @@ class RoundtableStore:
                     }
                 elif state_tx["controller_enabled"] and state_tx["controller_url"] != authorized_controller_url:
                     tx_error = RoundtableConflict("Controller settings changed during authorization; retry adding the agent")
-                elif state_tx["controller_enabled"] and (
-                    int(state_tx.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                elif authorized_controller_url is not None and (
+                    not state_tx["controller_enabled"]
+                    or int(state_tx.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
                     or int(state_tx.get("stop_seq") or 0) != expected_stop_seq
                 ):
                     tx_error = RoundtableConflict(
@@ -3170,8 +3195,9 @@ class RoundtableStore:
             elif state_tx["controller_enabled"] and state_tx["controller_url"] != authorized_controller_url:
                 # Controller settings changed while authorization was pending; do not claim without fresh approval.
                 claim_error = None
-            elif state_tx["controller_enabled"] and (
-                int(state_tx.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+            elif authorized_controller_url is not None and (
+                not state_tx["controller_enabled"]
+                or int(state_tx.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
                 or int(state_tx.get("stop_seq") or 0) != expected_stop_seq
             ):
                 # Enrollment or Stop All state changed while authorization was pending; leave job pending.
