@@ -288,12 +288,33 @@ class RoundtableStore:
                     stopped_all INTEGER NOT NULL DEFAULT 0,
                     stopped_reason TEXT,
                     stopped_at TEXT,
+                    controller_stop_held INTEGER NOT NULL DEFAULT 0,
+                    controller_stop_id TEXT,
+                    controller_stop_url TEXT,
+                    controller_stop_instance_id TEXT,
+                    controller_stop_generation INTEGER,
+                    controller_enrolled_url TEXT,
+                    controller_enrolled_instance_id TEXT,
+                    controller_enrollment_seq INTEGER NOT NULL DEFAULT 0,
+                    controller_last_stop_url TEXT,
+                    controller_last_stop_generation INTEGER,
+                    stop_seq INTEGER NOT NULL DEFAULT 0,
                     controller_enabled_set INTEGER NOT NULL DEFAULT 0,
                     controller_enabled INTEGER NOT NULL DEFAULT 0,
                     controller_url_set INTEGER NOT NULL DEFAULT 0,
                     controller_url TEXT,
                     controller_timeout_ms INTEGER,
                     updated_at TEXT NOT NULL
+                );
+
+                -- Per-instance high-water stop generation history so replay protection
+                -- stays scoped to each controller instance across resolved handoffs.
+                CREATE TABLE IF NOT EXISTS swarmlite_controller_generations (
+                    controller_url TEXT NOT NULL,
+                    controller_instance_id TEXT NOT NULL,
+                    last_stop_generation INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (controller_url, controller_instance_id)
                 );
 
                 -- Seat IDs revoked before their seat was created. A seat with one of
@@ -325,6 +346,24 @@ class RoundtableStore:
                     "revoked_at": "TEXT",
                 },
             )
+            self._ensure_columns(
+                connection,
+                "swarmlite_state",
+                {
+                    "controller_stop_held": "INTEGER NOT NULL DEFAULT 0",
+                    "controller_stop_id": "TEXT",
+                    "controller_stop_url": "TEXT",
+                    "controller_stop_instance_id": "TEXT",
+                    "controller_stop_generation": "INTEGER",
+                    "controller_enrolled_url": "TEXT",
+                    "controller_enrolled_instance_id": "TEXT",
+                    "controller_enrollment_seq": "INTEGER NOT NULL DEFAULT 0",
+                    "controller_last_stop_url": "TEXT",
+                    "controller_last_stop_generation": "INTEGER",
+                    "stop_seq": "INTEGER NOT NULL DEFAULT 0",
+                },
+            )
+            self._backfill_controller_generations(connection)
 
     @staticmethod
     def _ensure_columns(connection: sqlite3.Connection, table: str, expected: dict[str, str]) -> None:
@@ -332,6 +371,131 @@ class RoundtableStore:
         for name, ddl in expected.items():
             if name not in existing:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+    @staticmethod
+    def _backfill_controller_generations(connection: sqlite3.Connection) -> None:
+        """Backfill enrolled controller lineage and per-instance stop generations on upgrade."""
+        row = connection.execute("SELECT * FROM swarmlite_state WHERE id = 1").fetchone()
+        if row is None:
+            return
+        now = _iso(_now())
+        enrolled_url = row["controller_enrolled_url"]
+        enrolled_inst = row["controller_enrolled_instance_id"]
+        if enrolled_inst is None and row["controller_stop_held"] and row["controller_stop_instance_id"]:
+            enrolled_url = row["controller_stop_url"]
+            enrolled_inst = row["controller_stop_instance_id"]
+            connection.execute(
+                """
+                UPDATE swarmlite_state
+                SET controller_enrolled_url = ?,
+                    controller_enrolled_instance_id = ?,
+                    controller_enrollment_seq = CASE WHEN controller_enrollment_seq < 1 THEN 1 ELSE controller_enrollment_seq END
+                WHERE id = 1
+                """,
+                (enrolled_url, enrolled_inst),
+            )
+        elif enrolled_inst is not None and int(row["controller_enrollment_seq"] or 0) == 0:
+            connection.execute(
+                "UPDATE swarmlite_state SET controller_enrollment_seq = 1 WHERE id = 1"
+            )
+        if row["controller_last_stop_generation"] is not None:
+            url_key = row["controller_last_stop_url"] or ""
+            inst_key = enrolled_inst or row["controller_stop_instance_id"] or ""
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO swarmlite_controller_generations (
+                    controller_url, controller_instance_id, last_stop_generation, updated_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (url_key, inst_key, int(row["controller_last_stop_generation"]), now),
+            )
+        connection.commit()
+
+    @staticmethod
+    def _get_controller_generation(
+        connection: sqlite3.Connection,
+        controller_url: str | None,
+        controller_instance_id: str | None,
+    ) -> int | None:
+        row = connection.execute(
+            """
+            SELECT last_stop_generation
+            FROM swarmlite_controller_generations
+            WHERE controller_url = ? AND controller_instance_id = ?
+            """,
+            (controller_url or "", controller_instance_id or ""),
+        ).fetchone()
+        return int(row["last_stop_generation"]) if row is not None else None
+
+    @staticmethod
+    def _record_controller_generation(
+        connection: sqlite3.Connection,
+        controller_url: str | None,
+        controller_instance_id: str | None,
+        generation: int,
+        now_iso: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO swarmlite_controller_generations (
+                controller_url, controller_instance_id, last_stop_generation, updated_at
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT(controller_url, controller_instance_id) DO UPDATE SET
+                last_stop_generation = MAX(last_stop_generation, excluded.last_stop_generation),
+                updated_at = excluded.updated_at
+            """,
+            (controller_url or "", controller_instance_id or "", int(generation), now_iso),
+        )
+
+    def _enroll_controller_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        state: dict[str, Any],
+        controller_url: str,
+        controller_instance_id: str,
+        now_iso: str,
+    ) -> dict[str, Any] | None:
+        """Atomically enroll a controller instance inside an admission transaction once no hold is active."""
+        prev_url = state.get("controller_enrolled_url")
+        prev_inst = state.get("controller_enrolled_instance_id")
+        if prev_url == controller_url and prev_inst == controller_instance_id:
+            return None
+        self._ensure_state_row(connection, now_iso)
+        inst_gen = self._get_controller_generation(connection, controller_url, controller_instance_id)
+        next_enrollment_seq = int(state.get("controller_enrollment_seq") or 0) + 1
+        connection.execute(
+            """
+            UPDATE swarmlite_state
+            SET controller_enrolled_url = ?,
+                controller_enrolled_instance_id = ?,
+                controller_enrollment_seq = ?,
+                controller_last_stop_url = ?,
+                controller_last_stop_generation = ?,
+                updated_at = ?
+            WHERE id = 1
+            """,
+            (
+                controller_url,
+                controller_instance_id,
+                next_enrollment_seq,
+                controller_url if inst_gen is not None else None,
+                inst_gen,
+                now_iso,
+            ),
+        )
+        return {
+            "action_name": "swarmlite.controller",
+            "decision_code": "controller-enrolled",
+            "message": f"Enrolled local controller instance {controller_instance_id}",
+            "allowed": True,
+            "payload": {
+                "controller_url": controller_url,
+                "controller_id": controller_instance_id,
+                "previous_controller_id": prev_inst,
+                "enrollment_seq": next_enrollment_seq,
+                "last_stop_generation": inst_gen,
+            },
+        }
 
     def _log_event(
         self,
@@ -360,6 +524,17 @@ class RoundtableStore:
                 "stopped_all": False,
                 "stopped_reason": None,
                 "stopped_at": None,
+                "controller_stop_held": False,
+                "controller_stop_id": None,
+                "controller_stop_url": None,
+                "controller_stop_instance_id": None,
+                "controller_stop_generation": None,
+                "controller_enrolled_url": None,
+                "controller_enrolled_instance_id": None,
+                "controller_enrollment_seq": 0,
+                "controller_last_stop_url": None,
+                "controller_last_stop_generation": None,
+                "stop_seq": 0,
                 "controller_enabled": env_controller_enabled(),
                 "controller_url": env_controller_url(),
                 "controller_timeout_ms": env_controller_timeout_ms(),
@@ -370,6 +545,17 @@ class RoundtableStore:
             "stopped_all": bool(row["stopped_all"]),
             "stopped_reason": row["stopped_reason"],
             "stopped_at": row["stopped_at"],
+            "controller_stop_held": bool(row["controller_stop_held"]),
+            "controller_stop_id": row["controller_stop_id"],
+            "controller_stop_url": row["controller_stop_url"],
+            "controller_stop_instance_id": row["controller_stop_instance_id"],
+            "controller_stop_generation": row["controller_stop_generation"],
+            "controller_enrolled_url": row["controller_enrolled_url"],
+            "controller_enrolled_instance_id": row["controller_enrolled_instance_id"],
+            "controller_enrollment_seq": int(row["controller_enrollment_seq"] or 0),
+            "controller_last_stop_url": row["controller_last_stop_url"],
+            "controller_last_stop_generation": row["controller_last_stop_generation"],
+            "stop_seq": int(row["stop_seq"] or 0),
             "controller_enabled": bool(row["controller_enabled"]) if row["controller_enabled_set"] else env_controller_enabled(),
             "controller_url": row["controller_url"] if row["controller_url_set"] else env_controller_url(),
             "controller_timeout_ms": row["controller_timeout_ms"] or env_controller_timeout_ms(),
@@ -550,7 +736,9 @@ class RoundtableStore:
                     (default_ttl_seconds, now),
                 )
 
-            next_url = current["controller_url"]
+            prev_url = current["controller_url"]
+            prev_enabled = bool(current["controller_enabled"])
+            next_url = prev_url
             if controller_url is not _UNCHANGED:
                 if controller_url is None or not str(controller_url).strip():
                     next_url = None
@@ -559,18 +747,49 @@ class RoundtableStore:
                         next_url = validate_local_controller_url(str(controller_url))
                     except SwarmliteError as error:
                         raise RoundtableError(str(error)) from error
+
+            next_enabled = prev_enabled
+            if controller_enabled is not _UNCHANGED:
+                next_enabled = bool(controller_enabled)
+                if next_enabled and not next_url:
+                    raise RoundtableError("A local loopback controller_url is required to enable the controller hook")
+
+            if controller_url is not _UNCHANGED:
                 connection.execute(
                     "UPDATE swarmlite_state SET controller_url_set = 1, controller_url = ?, updated_at = ? WHERE id = 1",
                     (next_url, now),
                 )
 
             if controller_enabled is not _UNCHANGED:
-                enabled_bool = bool(controller_enabled)
-                if enabled_bool and not next_url:
-                    raise RoundtableError("A local loopback controller_url is required to enable the controller hook")
                 connection.execute(
                     "UPDATE swarmlite_state SET controller_enabled_set = 1, controller_enabled = ?, updated_at = ? WHERE id = 1",
-                    (int(enabled_bool), now),
+                    (int(next_enabled), now),
+                )
+
+            url_changed = next_url != prev_url
+            enabled_changed = next_enabled != prev_enabled
+            if url_changed and not current["controller_stop_held"]:
+                connection.execute(
+                    """
+                    UPDATE swarmlite_state
+                    SET controller_enrolled_url = NULL,
+                        controller_enrolled_instance_id = NULL,
+                        controller_last_stop_url = NULL,
+                        controller_last_stop_generation = NULL,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (now,),
+                )
+            if url_changed or enabled_changed:
+                connection.execute(
+                    """
+                    UPDATE swarmlite_state
+                    SET controller_enrollment_seq = controller_enrollment_seq + 1,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (now,),
                 )
 
             if controller_timeout_ms is not _UNCHANGED:
@@ -593,7 +812,13 @@ class RoundtableStore:
         *,
         source: str = "owner",
         requester: str | None = None,
+        stop_id: str | None = None,
+        stop_generation: int | None = None,
+        controller_id: str | None = None,
+        revoke_seat_ids: list[str] | None = None,
+        inline: bool = False,
         expected_controller_url: str | None = None,
+        expected_enrollment_seq: int | None = None,
         expected_seat_id: str | None = None,
         expected_seat_key_hash: str | None = None,
     ) -> dict[str, Any]:
@@ -602,10 +827,57 @@ class RoundtableStore:
         cleaned_requester = (requester or "").strip()[:60] or cleaned_source
         default_reason = "Controller activated Stop All" if cleaned_source == "controller" else "Operator activated Stop All"
         cleaned_reason = (reason or "").strip()[:200] or default_reason
+        cleaned_stop_id: str | None = None
+        if stop_id is not None:
+            if not isinstance(stop_id, str):
+                raise RoundtableError("stop_id must be a string")
+            cleaned_stop_id = stop_id.strip()[:128] or None
+        cleaned_stop_generation: int | None = None
+        if stop_generation is not None:
+            if isinstance(stop_generation, bool) or not isinstance(stop_generation, int) or stop_generation < 1:
+                raise RoundtableError("stop_generation must be a positive integer")
+            cleaned_stop_generation = int(stop_generation)
+        cleaned_controller_id: str | None = None
+        if controller_id is not None:
+            if not isinstance(controller_id, str):
+                raise RoundtableError("controller_id must be a string")
+            cleaned_controller_id = controller_id.strip()[:128] or None
+        cleaned_revoke_seat_ids: list[str] = []
+        if revoke_seat_ids is not None:
+            if not isinstance(revoke_seat_ids, list):
+                raise RoundtableError("revoke_seat_ids must be a list of seat IDs")
+            seen_sids: set[str] = set()
+            for raw_sid in revoke_seat_ids:
+                if not isinstance(raw_sid, str):
+                    raise RoundtableError("Each seat_id in revoke_seat_ids must be a string")
+                sid = raw_sid.strip()
+                if not sid:
+                    continue
+                if not SEAT_ID.match(sid):
+                    raise RoundtableError("seat_id must be 1-64 letters, digits, '_' or '-'")
+                if sid not in seen_sids:
+                    seen_sids.add(sid)
+                    cleaned_revoke_seat_ids.append(sid)
         ignored_stale_controller = False
+        ignored_stale_generation = False
+        lineage_conflict = False
+        idempotent_repeat = False
         seat_auth_error: Exception | None = None
         stopped_rooms = 0
         cancelled_jobs = 0
+        next_stop_seq = 0
+        next_held = False
+        next_stop_id: str | None = None
+        next_stop_url: str | None = None
+        next_stop_instance_id: str | None = None
+        next_stop_gen: int | None = None
+        next_enrolled_url: str | None = None
+        next_enrolled_instance_id: str | None = None
+        next_last_url: str | None = None
+        next_last_gen: int | None = None
+        revoked_seat_ids: list[str] = []
+        revoked_existing_logs: list[dict[str, Any]] = []
+        revoked_precreate_logs: list[str] = []
         with self._tx() as connection:
             self._ensure_state_row(connection, now)
             state = self._read_swarmlite_state(connection)
@@ -619,40 +891,275 @@ class RoundtableStore:
                 not state["controller_enabled"] or state["controller_url"] != expected_controller_url
             ):
                 ignored_stale_controller = True
+            if seat_auth_error is None and not ignored_stale_controller and expected_enrollment_seq is not None and (
+                int(state.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+            ):
+                ignored_stale_controller = True
             if seat_auth_error is None and not ignored_stale_controller:
-                connection.execute(
-                    """
-                    UPDATE swarmlite_state
-                    SET stopped_all = 1, stopped_reason = ?, stopped_at = ?, updated_at = ?
-                    WHERE id = 1
-                    """,
-                    (cleaned_reason, now, now),
+                existing_hold = bool(state["stopped_all"] and state["controller_stop_held"])
+                origin_url = expected_controller_url or (
+                    state["controller_url"] if state["controller_enabled"] else None
                 )
-                rooms = connection.execute("SELECT id, paused FROM roundtable_rooms").fetchall()
-                for room in rooms:
-                    if not room["paused"]:
-                        connection.execute(
-                            "UPDATE roundtable_rooms SET paused = 1, paused_by_stop_all = 1, updated_at = ? WHERE id = ?",
-                            (now, room["id"]),
-                        )
-                        stopped_rooms += 1
-                    self._insert_message(
-                        connection,
-                        room["id"],
-                        "system",
-                        None,
-                        "Roundtable",
-                        f"Stop All activated ({cleaned_reason}). All agents and active meetings are stopped until Resume All.",
-                        None,
+                last_ctrl_url = state.get("controller_last_stop_url")
+                last_ctrl_gen = state.get("controller_last_stop_generation")
+                active_ctrl_gen = state.get("controller_stop_generation")
+                active_ctrl_instance = state.get("controller_stop_instance_id")
+                enrolled_url = state.get("controller_enrolled_url")
+                enrolled_instance = state.get("controller_enrolled_instance_id")
+                same_enrolled_url = (origin_url is not None and enrolled_url == origin_url) or (
+                    origin_url is None and enrolled_url is None
+                )
+
+                # 1. Controller-state continuity check: an unresolved hold placed by a controller
+                #    instance can NEVER be displaced by a different or fresh controller instance,
+                #    even if the newcomer sends a higher stop_generation counter.
+                if (
+                    cleaned_source == "controller"
+                    and existing_hold
+                    and (
+                        (active_ctrl_instance is not None and cleaned_controller_id != active_ctrl_instance)
+                        or (active_ctrl_instance is None and cleaned_controller_id is not None)
                     )
-                cancelled_jobs = connection.execute(
-                    """
-                    UPDATE roundtable_jobs
-                    SET status = 'cancelled', reason = 'stop_all', claim_hash = NULL, note = NULL, updated_at = ?
-                    WHERE status IN ('pending', 'claimed')
-                    """,
-                    (now,),
-                ).rowcount
+                ):
+                    ignored_stale_generation = True
+                    lineage_conflict = True
+
+                # 2. Enrolled controller instance check: once a lineage-tracked controller is enrolled
+                #    at this URL, only that enrolled instance may place a controller-held Stop All
+                #    until a replacement instance is legitimately enrolled after any hold is resolved.
+                if (
+                    not ignored_stale_generation
+                    and cleaned_source == "controller"
+                    and not existing_hold
+                    and same_enrolled_url
+                    and enrolled_instance is not None
+                    and cleaned_controller_id != enrolled_instance
+                ):
+                    ignored_stale_generation = True
+                    lineage_conflict = True
+
+                # 3. Per-instance monotonic stop generation check inside the same transaction.
+                if not ignored_stale_generation and cleaned_source == "controller" and cleaned_stop_generation is not None:
+                    inst_last_gen = self._get_controller_generation(connection, origin_url, cleaned_controller_id)
+                    same_active_ctrl = (origin_url is not None and state.get("controller_stop_url") == origin_url) or (
+                        origin_url is None and state.get("controller_stop_url") is None
+                    )
+                    if inst_last_gen is not None and cleaned_stop_generation < inst_last_gen:
+                        ignored_stale_generation = True
+                    elif inst_last_gen is not None and cleaned_stop_generation == inst_last_gen:
+                        if (
+                            existing_hold
+                            and same_active_ctrl
+                            and active_ctrl_instance == cleaned_controller_id
+                            and active_ctrl_gen is not None
+                            and cleaned_stop_generation == int(active_ctrl_gen)
+                            and (cleaned_stop_id is None or cleaned_stop_id == state["controller_stop_id"])
+                        ):
+                            # Repeated delivery for the already-applied controller stop: idempotent.
+                            idempotent_repeat = True
+                            next_stop_seq = int(state.get("stop_seq") or 0)
+                            next_held = True
+                            next_stop_id = state["controller_stop_id"]
+                            next_stop_url = state["controller_stop_url"]
+                            next_stop_instance_id = active_ctrl_instance
+                            next_stop_gen = active_ctrl_gen
+                            next_enrolled_url = enrolled_url
+                            next_enrolled_instance_id = enrolled_instance
+                            next_last_url = last_ctrl_url
+                            next_last_gen = last_ctrl_gen
+                        else:
+                            # Either this generation was already cleared, or a conflicting stop_id
+                            # attempted to displace an unresolved hold at the same generation.
+                            ignored_stale_generation = True
+
+                if not ignored_stale_generation and not idempotent_repeat:
+                    next_stop_seq = int(state.get("stop_seq") or 0) + 1
+                    next_enrolled_url = enrolled_url
+                    next_enrolled_instance_id = enrolled_instance
+                    next_last_url = last_ctrl_url
+                    next_last_gen = last_ctrl_gen
+                    if cleaned_source == "controller" and inline:
+                        if existing_hold:
+                            # A delayed inline denial must never overwrite an existing correlated hold.
+                            next_held = True
+                            next_stop_id = state["controller_stop_id"]
+                            next_stop_url = state["controller_stop_url"]
+                            next_stop_instance_id = active_ctrl_instance
+                            next_stop_gen = active_ctrl_gen
+                        elif cleaned_stop_id is not None:
+                            next_held = True
+                            next_stop_id = cleaned_stop_id
+                            next_stop_url = origin_url
+                            next_stop_instance_id = cleaned_controller_id
+                            next_stop_gen = cleaned_stop_generation
+                            if cleaned_controller_id is not None:
+                                next_enrolled_url = origin_url
+                                next_enrolled_instance_id = cleaned_controller_id
+                            if cleaned_stop_generation is not None:
+                                next_last_url = origin_url
+                                next_last_gen = cleaned_stop_generation
+                                self._record_controller_generation(
+                                    connection, origin_url, cleaned_controller_id, cleaned_stop_generation, now
+                                )
+                        else:
+                            # Uncorrelated inline stop activates Stop All without establishing a hold
+                            # under a synthetic stop_id that the controller never recorded.
+                            next_held = False
+                            next_stop_id = None
+                            next_stop_url = None
+                            next_stop_instance_id = None
+                            next_stop_gen = None
+                    elif cleaned_source == "controller":
+                        next_held = True
+                        next_stop_id = cleaned_stop_id or f"stop_{secrets.token_hex(12)}"
+                        next_stop_url = origin_url
+                        next_stop_instance_id = cleaned_controller_id
+                        next_stop_gen = cleaned_stop_generation
+                        if cleaned_controller_id is not None:
+                            next_enrolled_url = origin_url
+                            next_enrolled_instance_id = cleaned_controller_id
+                        if cleaned_stop_generation is not None:
+                            next_last_url = origin_url
+                            next_last_gen = cleaned_stop_generation
+                            self._record_controller_generation(
+                                connection, origin_url, cleaned_controller_id, cleaned_stop_generation, now
+                            )
+                    elif existing_hold:
+                        # Ordinary owner Stop All must never downgrade an active controller-held stop.
+                        next_held = True
+                        next_stop_id = state["controller_stop_id"]
+                        next_stop_url = state["controller_stop_url"]
+                        next_stop_instance_id = active_ctrl_instance
+                        next_stop_gen = active_ctrl_gen
+                    else:
+                        next_held = False
+                        next_stop_id = None
+                        next_stop_url = None
+                        next_stop_instance_id = None
+                        next_stop_gen = None
+                    next_enrollment_seq = int(state.get("controller_enrollment_seq") or 0)
+                    if next_enrolled_url != enrolled_url or next_enrolled_instance_id != enrolled_instance:
+                        next_enrollment_seq += 1
+                    connection.execute(
+                        """
+                        UPDATE swarmlite_state
+                        SET stopped_all = 1,
+                            stopped_reason = ?,
+                            stopped_at = ?,
+                            controller_stop_held = ?,
+                            controller_stop_id = ?,
+                            controller_stop_url = ?,
+                            controller_stop_instance_id = ?,
+                            controller_stop_generation = ?,
+                            controller_enrolled_url = ?,
+                            controller_enrolled_instance_id = ?,
+                            controller_enrollment_seq = ?,
+                            controller_last_stop_url = ?,
+                            controller_last_stop_generation = ?,
+                            stop_seq = ?,
+                            updated_at = ?
+                        WHERE id = 1
+                        """,
+                        (
+                            cleaned_reason,
+                            now,
+                            int(next_held),
+                            next_stop_id,
+                            next_stop_url,
+                            next_stop_instance_id,
+                            next_stop_gen,
+                            next_enrolled_url,
+                            next_enrolled_instance_id,
+                            next_enrollment_seq,
+                            next_last_url,
+                            next_last_gen,
+                            next_stop_seq,
+                            now,
+                        ),
+                    )
+                    rooms = connection.execute("SELECT id, paused FROM roundtable_rooms").fetchall()
+                    for room in rooms:
+                        if not room["paused"]:
+                            connection.execute(
+                                "UPDATE roundtable_rooms SET paused = 1, paused_by_stop_all = 1, updated_at = ? WHERE id = ?",
+                                (now, room["id"]),
+                            )
+                            stopped_rooms += 1
+                        self._insert_message(
+                            connection,
+                            room["id"],
+                            "system",
+                            None,
+                            "Roundtable",
+                            f"Stop All activated ({cleaned_reason}). All agents and active meetings are stopped until Resume All.",
+                            None,
+                        )
+                    cancelled_jobs = connection.execute(
+                        """
+                        UPDATE roundtable_jobs
+                        SET status = 'cancelled', reason = 'stop_all', claim_hash = NULL, note = NULL, updated_at = ?
+                        WHERE status IN ('pending', 'claimed')
+                        """,
+                        (now,),
+                    ).rowcount
+
+                # Commit exact-ID revocations atomically with the stop (and idempotently on repeat),
+                # including tombstones for seat IDs whose creation is still in flight.
+                if not ignored_stale_generation:
+                    for sid in cleaned_revoke_seat_ids:
+                        seat_row = connection.execute(
+                            "SELECT * FROM roundtable_seats WHERE id = ?",
+                            (sid,),
+                        ).fetchone()
+                        if seat_row is None:
+                            inserted = connection.execute(
+                                "INSERT OR IGNORE INTO swarmlite_revoked_seat_ids (seat_id, reason, revoked_at) VALUES (?, ?, ?)",
+                                (sid, cleaned_reason, now),
+                            ).rowcount
+                            if inserted > 0:
+                                revoked_precreate_logs.append(sid)
+                        else:
+                            already_revoked = seat_row["revoked_at"] is not None
+                            connection.execute(
+                                "INSERT OR IGNORE INTO swarmlite_revoked_seat_ids (seat_id, reason, revoked_at) VALUES (?, ?, ?)",
+                                (seat_row["id"], cleaned_reason, seat_row["revoked_at"] or now),
+                            )
+                            if not already_revoked:
+                                connection.execute(
+                                    """
+                                    UPDATE roundtable_seats
+                                    SET enabled = 0, revoked_at = ?, key_hash = ?
+                                    WHERE id = ?
+                                    """,
+                                    (now, _hash(secrets.token_urlsafe(32)), seat_row["id"]),
+                                )
+                            seat_cancelled = connection.execute(
+                                """
+                                UPDATE roundtable_jobs
+                                SET status = 'cancelled', reason = 'revoked', claim_hash = NULL, note = NULL, updated_at = ?
+                                WHERE seat_id = ? AND status IN ('pending', 'claimed')
+                                """,
+                                (now, seat_row["id"]),
+                            ).rowcount
+                            if not already_revoked:
+                                self._insert_message(
+                                    connection,
+                                    seat_row["room_id"],
+                                    "system",
+                                    None,
+                                    "Roundtable",
+                                    f"@{seat_row['slug']} was revoked ({cleaned_reason}). Cancelled {seat_cancelled} open job(s).",
+                                    None,
+                                )
+                                revoked_existing_logs.append(
+                                    {
+                                        "room_id": seat_row["room_id"],
+                                        "seat_id": seat_row["id"],
+                                        "slug": seat_row["slug"],
+                                        "cancelled_jobs": seat_cancelled,
+                                    }
+                                )
+                        revoked_seat_ids.append(sid)
 
         if seat_auth_error is not None:
             raise seat_auth_error
@@ -668,8 +1175,47 @@ class RoundtableStore:
             return {
                 **self.get_swarmlite_status(),
                 "applied": False,
+                "stale": True,
                 "source": cleaned_source,
                 "requester": cleaned_requester,
+                "stop_id": None,
+                "stop_seq": int(state.get("stop_seq") or 0),
+                "revoked_seat_ids": [],
+                "stopped_rooms": 0,
+                "cancelled_jobs": 0,
+                "controller_notified": None,
+            }
+
+        if ignored_stale_generation:
+            current_status = self.get_swarmlite_status()
+            self._log_event(
+                action_name="swarmlite.controller",
+                decision_code="controller-stop-lineage-conflict" if lineage_conflict else "controller-stop-stale-ignored",
+                message=(
+                    "Ignored controller Stop All from a different or unenrolled controller instance"
+                    if lineage_conflict
+                    else f"Ignored stale controller Stop All (generation {cleaned_stop_generation})"
+                ),
+                allowed=False,
+                payload={
+                    "command": "stop_all",
+                    "stale_stop_id": cleaned_stop_id,
+                    "stale_generation": cleaned_stop_generation,
+                    "lineage_conflict": lineage_conflict,
+                    "current_stop_id": current_status.get("controller_stop_id"),
+                    "current_generation": current_status.get("controller_last_stop_generation"),
+                },
+            )
+            return {
+                **current_status,
+                "applied": False,
+                "stale": True,
+                "lineage_conflict": lineage_conflict,
+                "source": cleaned_source,
+                "requester": cleaned_requester,
+                "stop_id": current_status.get("controller_stop_id"),
+                "stop_seq": int(current_status.get("stop_seq") or 0),
+                "revoked_seat_ids": [],
                 "stopped_rooms": 0,
                 "cancelled_jobs": 0,
                 "controller_notified": None,
@@ -684,10 +1230,37 @@ class RoundtableStore:
                 "source": cleaned_source,
                 "requester": cleaned_requester,
                 "reason": cleaned_reason,
+                "controller_stop_held": next_held,
+                "stop_id": next_stop_id,
+                "stop_seq": next_stop_seq,
+                "revoked_seat_ids": revoked_seat_ids,
                 "stopped_rooms": stopped_rooms,
                 "cancelled_jobs": cancelled_jobs,
             },
         )
+        for sid in revoked_precreate_logs:
+            self._log_event(
+                action_name="swarmlite.revoke",
+                decision_code="agent-revoked-before-create",
+                message=f"Revoked seat ID {sid} before creation ({cleaned_reason}); it can no longer be created",
+                allowed=False,
+                payload={"seat_id": sid, "reason": cleaned_reason, "stop_id": next_stop_id},
+            )
+        for item in revoked_existing_logs:
+            self._log_event(
+                action_name="swarmlite.revoke",
+                decision_code="agent-revoked",
+                message=f"Revoked agent @{item['slug']} ({cleaned_reason})",
+                allowed=False,
+                payload={
+                    "room_id": item["room_id"],
+                    "seat_id": item["seat_id"],
+                    "slug": item["slug"],
+                    "reason": cleaned_reason,
+                    "stop_id": next_stop_id,
+                    "cancelled_jobs": item["cancelled_jobs"],
+                },
+            )
 
         controller_notified: bool | None = None
         if cleaned_source != "controller" and state["controller_enabled"] and state["controller_url"]:
@@ -723,51 +1296,225 @@ class RoundtableStore:
         return {
             **self.get_swarmlite_status(),
             "applied": True,
+            "already_applied": idempotent_repeat,
             "source": cleaned_source,
             "requester": cleaned_requester,
+            "stop_id": next_stop_id,
+            "stop_generation": next_stop_gen,
+            "stop_seq": next_stop_seq,
+            "revoked_seat_ids": revoked_seat_ids,
             "stopped_rooms": stopped_rooms,
             "cancelled_jobs": cancelled_jobs,
             "controller_notified": controller_notified,
         }
 
     def resume_all(self) -> dict[str, Any]:
+        with self._read() as connection:
+            initial_state = self._read_swarmlite_state(connection)
+
+        controller_authorized = False
+        expected_stop_id: str | None = None
+        expected_stop_seq: int | None = None
+        expected_enrollment_seq: int | None = None
+        expected_controller_url: str | None = None
+        expected_stop_url: str | None = None
+        expected_stop_instance: str | None = None
+        if initial_state["stopped_all"] and initial_state["controller_stop_held"]:
+            expected_stop_id = initial_state["controller_stop_id"]
+            expected_stop_seq = int(initial_state.get("stop_seq") or 0)
+            expected_enrollment_seq = int(initial_state.get("controller_enrollment_seq") or 0)
+            expected_stop_url = initial_state.get("controller_stop_url")
+            expected_stop_instance = initial_state.get("controller_stop_instance_id")
+            consulted_url = initial_state["controller_url"]
+            if expected_stop_url and (not initial_state["controller_enabled"] or consulted_url != expected_stop_url):
+                self._log_event(
+                    action_name="swarmlite.controller",
+                    decision_code="controller-resume-wrong-controller",
+                    message="Refused Resume All: controller-held Stop All is bound to the originating controller",
+                    allowed=False,
+                    payload={
+                        "event": "resume_all",
+                        "stop_id": expected_stop_id,
+                        "stop_seq": expected_stop_seq,
+                        "origin_controller_url": expected_stop_url,
+                        "current_controller_url": consulted_url,
+                    },
+                )
+                raise RoundtableLocked(
+                    "Controller-held Stop All is bound to the originating controller; restore that controller to authorize Resume All"
+                )
+            if not initial_state["controller_enabled"] or not consulted_url:
+                self._log_event(
+                    action_name="swarmlite.controller",
+                    decision_code="controller-resume-unreachable",
+                    message="Refused Resume All: controller-held Stop All requires an enabled local controller",
+                    allowed=False,
+                    payload={"event": "resume_all", "stop_id": expected_stop_id, "stop_seq": expected_stop_seq},
+                )
+                raise RoundtableUnavailable("Controller-held Stop All requires an enabled local controller to authorize Resume All")
+            try:
+                hook = LocalControllerHook(consulted_url, initial_state["controller_timeout_ms"])
+            except SwarmliteError as error:
+                self._log_event(
+                    action_name="swarmlite.controller",
+                    decision_code="controller-resume-unreachable",
+                    message=f"Refused Resume All: {error}",
+                    allowed=False,
+                    payload={"event": "resume_all", "stop_id": expected_stop_id, "stop_seq": expected_stop_seq},
+                )
+                raise RoundtableUnavailable(str(error)) from error
+            resume_payload: dict[str, Any] = {
+                "event": "resume_all",
+                "stop_id": expected_stop_id,
+                "stop_seq": expected_stop_seq,
+                "stopped_at": initial_state["stopped_at"],
+                "reason": initial_state["stopped_reason"],
+            }
+            if expected_stop_instance:
+                resume_payload["controller_id"] = expected_stop_instance
+            decision = hook.authorize_start(resume_payload)
+            if decision["allowed"] and expected_stop_instance and decision.get("controller_id") != expected_stop_instance:
+                self._log_event(
+                    action_name="swarmlite.controller",
+                    decision_code="controller-resume-wrong-controller",
+                    message="Refused Resume All: controller response lineage did not match originating hold",
+                    allowed=False,
+                    payload={
+                        "event": "resume_all",
+                        "stop_id": expected_stop_id,
+                        "expected_controller_id": expected_stop_instance,
+                        "response_controller_id": decision.get("controller_id"),
+                    },
+                )
+                raise RoundtableLocked("Controller-held Stop All is bound to the originating controller instance")
+            if not decision["allowed"]:
+                if not decision["reachable"]:
+                    self._log_event(
+                        action_name="swarmlite.controller",
+                        decision_code="controller-resume-unreachable",
+                        message=f"Refused Resume All: {decision['reason']}",
+                        allowed=False,
+                        payload={"event": "resume_all", "stop_id": expected_stop_id, "stop_seq": expected_stop_seq},
+                    )
+                    raise RoundtableUnavailable("Local controller did not respond; keeping Stop All active")
+                self._log_event(
+                    action_name="swarmlite.controller",
+                    decision_code="controller-resume-denied",
+                    message=f"Controller kept Stop All active: {decision['reason']}",
+                    allowed=False,
+                    payload={
+                        "event": "resume_all",
+                        "stop_id": expected_stop_id,
+                        "stop_seq": expected_stop_seq,
+                        "reason": decision["reason"],
+                    },
+                )
+                raise RoundtableLocked(f"Controller kept Stop All active: {decision['reason']}")
+            controller_authorized = True
+            expected_controller_url = consulted_url
+
         now = _iso(_now())
+        tx_error: Exception | None = None
+        stale_event: dict[str, Any] | None = None
+        resumed_rooms = 0
         with self._tx() as connection:
             self._ensure_state_row(connection, now)
-            connection.execute(
-                """
-                UPDATE swarmlite_state
-                SET stopped_all = 0, stopped_reason = NULL, stopped_at = NULL, updated_at = ?
-                WHERE id = 1
-                """,
-                (now,),
-            )
-            rooms = connection.execute(
-                "SELECT id FROM roundtable_rooms WHERE paused_by_stop_all = 1"
-            ).fetchall()
-            resumed_rooms = 0
-            for room in rooms:
+            current = self._read_swarmlite_state(connection)
+            if controller_authorized:
+                if (
+                    current["stopped_all"]
+                    and (
+                        not current["controller_stop_held"]
+                        or current["controller_stop_id"] != expected_stop_id
+                        or current.get("controller_stop_url") != expected_stop_url
+                        or current.get("controller_stop_instance_id") != expected_stop_instance
+                        or int(current.get("stop_seq") or 0) != expected_stop_seq
+                        or int(current.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                        or not current["controller_enabled"]
+                        or current["controller_url"] != expected_controller_url
+                    )
+                ):
+                    tx_error = RoundtableLocked("A newer Stop All or controller change occurred during Resume All; Stop All remains active.")
+                    stale_event = {
+                        "action_name": "swarmlite.controller",
+                        "decision_code": "controller-resume-stale",
+                        "message": "Ignored Resume All approval because Stop All or controller state changed during authorization",
+                        "allowed": False,
+                        "payload": {
+                            "event": "resume_all",
+                            "expected_stop_id": expected_stop_id,
+                            "current_stop_id": current["controller_stop_id"],
+                            "expected_stop_seq": expected_stop_seq,
+                            "current_stop_seq": int(current.get("stop_seq") or 0),
+                            "expected_enrollment_seq": expected_enrollment_seq,
+                            "current_enrollment_seq": int(current.get("controller_enrollment_seq") or 0),
+                        },
+                    }
+            elif current["stopped_all"] and current["controller_stop_held"]:
+                tx_error = RoundtableLocked("A controller-held Stop All is active; retry Resume All.")
+                stale_event = {
+                    "action_name": "swarmlite.controller",
+                    "decision_code": "controller-resume-stale",
+                    "message": "Refused Resume All because a controller-held Stop All became active before clear",
+                    "allowed": False,
+                    "payload": {
+                        "event": "resume_all",
+                        "current_stop_id": current["controller_stop_id"],
+                        "current_stop_seq": int(current.get("stop_seq") or 0),
+                    },
+                }
+
+            if tx_error is None:
                 connection.execute(
-                    "UPDATE roundtable_rooms SET paused = 0, paused_by_stop_all = 0, updated_at = ? WHERE id = ?",
-                    (now, room["id"]),
+                    """
+                    UPDATE swarmlite_state
+                    SET stopped_all = 0,
+                        stopped_reason = NULL,
+                        stopped_at = NULL,
+                        controller_stop_held = 0,
+                        controller_stop_id = NULL,
+                        controller_stop_url = NULL,
+                        controller_stop_instance_id = NULL,
+                        controller_stop_generation = NULL,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (now,),
                 )
-                resumed_rooms += 1
-                self._insert_message(
-                    connection,
-                    room["id"],
-                    "system",
-                    None,
-                    "Roundtable",
-                    "Stop All cleared. Normal operation resumed.",
-                    None,
-                )
+                rooms = connection.execute(
+                    "SELECT id FROM roundtable_rooms WHERE paused_by_stop_all = 1"
+                ).fetchall()
+                for room in rooms:
+                    connection.execute(
+                        "UPDATE roundtable_rooms SET paused = 0, paused_by_stop_all = 0, updated_at = ? WHERE id = ?",
+                        (now, room["id"]),
+                    )
+                    resumed_rooms += 1
+                    self._insert_message(
+                        connection,
+                        room["id"],
+                        "system",
+                        None,
+                        "Roundtable",
+                        "Stop All cleared. Normal operation resumed.",
+                        None,
+                    )
+
+        if stale_event is not None:
+            self._log_event(**stale_event)
+        if tx_error is not None:
+            raise tx_error
 
         self._log_event(
             action_name="swarmlite.resume_all",
             decision_code="stop-all-resumed",
             message=f"Stop All cleared; resumed {resumed_rooms} room(s)",
             allowed=True,
-            payload={"resumed_rooms": resumed_rooms},
+            payload={
+                "resumed_rooms": resumed_rooms,
+                "controller_authorized": controller_authorized,
+                "cleared_stop_id": expected_stop_id,
+            },
         )
         return {
             **self.get_swarmlite_status(),
@@ -789,6 +1536,7 @@ class RoundtableStore:
         slug: str | None = None,
         reason: str | None = None,
         expected_controller_url: str | None = None,
+        expected_enrollment_seq: int | None = None,
         expected_seat_key_hash: str | None = None,
     ) -> dict[str, Any]:
         now = _iso(_now())
@@ -821,9 +1569,15 @@ class RoundtableStore:
 
             if expected_seat_key_hash is not None:
                 seat_auth_error = self._verify_seat_key_in_tx(row, expected_seat_key_hash)
-            if seat_auth_error is None and expected_controller_url is not None:
+            if seat_auth_error is None and (expected_controller_url is not None or expected_enrollment_seq is not None):
                 state = self._read_swarmlite_state(connection)
-                if not state["controller_enabled"] or state["controller_url"] != expected_controller_url:
+                if expected_controller_url is not None and (
+                    not state["controller_enabled"] or state["controller_url"] != expected_controller_url
+                ):
+                    ignored_stale_controller = True
+                elif expected_enrollment_seq is not None and (
+                    int(state.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                ):
                     ignored_stale_controller = True
             if (
                 seat_auth_error is None
@@ -1106,6 +1860,9 @@ class RoundtableStore:
         # decision to this exact seat and revoke it even before creation completes.
         seat_id = new_id()
         authorized_controller_url: str | None = None
+        authorized_controller_id: str | None = None
+        expected_enrollment_seq = int(state.get("controller_enrollment_seq") or 0)
+        expected_stop_seq = int(state.get("stop_seq") or 0)
         if state["controller_enabled"]:
             consulted_url = state["controller_url"]
             if not consulted_url:
@@ -1148,7 +1905,12 @@ class RoundtableStore:
                         reason=decision["reason"],
                         source="controller",
                         requester="controller",
+                        stop_id=decision.get("stop_id"),
+                        stop_generation=decision.get("stop_generation"),
+                        controller_id=decision.get("controller_id"),
+                        inline=True,
                         expected_controller_url=consulted_url,
+                        expected_enrollment_seq=expected_enrollment_seq,
                     )
                     if stop_res.get("applied", True):
                         raise RoundtableLocked(f"Controller activated Stop All: {decision['reason']}")
@@ -1171,11 +1933,13 @@ class RoundtableStore:
                 )
                 raise RoundtableForbidden(f"Controller denied agent start: {decision['reason']}")
             authorized_controller_url = consulted_url
+            authorized_controller_id = decision.get("controller_id")
 
         secret = secrets.token_urlsafe(32)
         expired_tx: list[dict[str, Any]] = []
         tx_error: Exception | None = None
         refusal_event: dict[str, Any] | None = None
+        enroll_event: dict[str, Any] | None = None
         final_expires_at: str | None = None
         try:
             with self._tx() as connection:
@@ -1184,7 +1948,7 @@ class RoundtableStore:
                 now_iso = _iso(now_tx)
                 expired_tx = self._sweep_expired_seats(connection, now_tx)
                 state_tx = self._read_swarmlite_state(connection)
-                if state_tx["stopped_all"]:
+                if state_tx["stopped_all"] or state_tx["controller_stop_held"]:
                     tx_error = RoundtableLocked("Stop All is active. Resume All before adding agents.")
                     refusal_event = {
                         "action_name": "swarmlite.spawn",
@@ -1206,6 +1970,44 @@ class RoundtableStore:
                     }
                 elif state_tx["controller_enabled"] and state_tx["controller_url"] != authorized_controller_url:
                     tx_error = RoundtableConflict("Controller settings changed during authorization; retry adding the agent")
+                elif authorized_controller_url is not None and (
+                    not state_tx["controller_enabled"]
+                    or int(state_tx.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                    or int(state_tx.get("stop_seq") or 0) != expected_stop_seq
+                ):
+                    tx_error = RoundtableConflict(
+                        "Controller enrollment or stop state changed during authorization; retry adding the agent"
+                    )
+                    refusal_event = {
+                        "action_name": "swarmlite.controller",
+                        "decision_code": "controller-enrollment-stale",
+                        "message": f"Refused spawning @{slug}: authorization predated a committed enrollment or stop change",
+                        "allowed": False,
+                        "payload": {
+                            "room_id": room_id,
+                            "slug": slug,
+                            "controller_url": authorized_controller_url,
+                            "expected_enrollment_seq": expected_enrollment_seq,
+                            "current_enrollment_seq": int(state_tx.get("controller_enrollment_seq") or 0),
+                            "expected_stop_seq": expected_stop_seq,
+                            "current_stop_seq": int(state_tx.get("stop_seq") or 0),
+                        },
+                    }
+                elif (
+                    state_tx["controller_enabled"]
+                    and authorized_controller_url is not None
+                    and state_tx.get("controller_enrolled_url") == authorized_controller_url
+                    and state_tx.get("controller_enrolled_instance_id") is not None
+                    and authorized_controller_id is None
+                ):
+                    tx_error = RoundtableConflict("Controller response omitted controller_id required to verify stop authority")
+                    refusal_event = {
+                        "action_name": "swarmlite.controller",
+                        "decision_code": "controller-lineage-missing",
+                        "message": f"Refused spawning @{slug}: controller approval omitted controller_id",
+                        "allowed": False,
+                        "payload": {"room_id": room_id, "slug": slug, "controller_url": authorized_controller_url},
+                    }
                 elif absolute_expires_at is not None and _parse(absolute_expires_at) <= now_tx:
                     tx_error = RoundtableError("expires_at elapsed before seat creation completed")
                     refusal_event = {
@@ -1247,6 +2049,14 @@ class RoundtableStore:
                             }
 
                 if tx_error is None:
+                    if (
+                        state_tx["controller_enabled"]
+                        and authorized_controller_url is not None
+                        and authorized_controller_id is not None
+                    ):
+                        enroll_event = self._enroll_controller_in_tx(
+                            connection, state_tx, authorized_controller_url, authorized_controller_id, now_iso
+                        )
                     connection.execute(
                         """
                         INSERT INTO roundtable_seats (
@@ -1272,6 +2082,8 @@ class RoundtableStore:
         except sqlite3.IntegrityError as error:
             raise RoundtableError(f"@{slug} is already in this room") from error
         self._log_expired_seats(expired_tx)
+        if enroll_event is not None:
+            self._log_event(**enroll_event)
         if tx_error is not None:
             if refusal_event is not None:
                 self._log_event(**refusal_event)
@@ -2230,6 +3042,9 @@ class RoundtableStore:
 
         # Optional local-only controller check before starting an agent job.
         authorized_controller_url: str | None = None
+        authorized_controller_id: str | None = None
+        expected_enrollment_seq = int(state.get("controller_enrollment_seq") or 0)
+        expected_stop_seq = int(state.get("stop_seq") or 0)
         if state["controller_enabled"]:
             consulted_url = state["controller_url"]
             if not consulted_url:
@@ -2276,7 +3091,12 @@ class RoundtableStore:
                         reason=decision["reason"],
                         source="controller",
                         requester="controller",
+                        stop_id=decision.get("stop_id"),
+                        stop_generation=decision.get("stop_generation"),
+                        controller_id=decision.get("controller_id"),
+                        inline=True,
                         expected_controller_url=consulted_url,
+                        expected_enrollment_seq=expected_enrollment_seq,
                         expected_seat_id=seat["id"],
                         expected_seat_key_hash=key_hash,
                     )
@@ -2288,6 +3108,7 @@ class RoundtableStore:
                         seat_id=seat["id"],
                         reason=decision["reason"],
                         expected_controller_url=consulted_url,
+                        expected_enrollment_seq=expected_enrollment_seq,
                         expected_seat_key_hash=key_hash,
                     )
                     if revoke_res.get("applied", True):
@@ -2301,6 +3122,7 @@ class RoundtableStore:
                     reason=code,
                     notice=f"Local controller refused starting @{seat['slug']} ({decision['reason']}).",
                     expected_controller_url=consulted_url,
+                    expected_enrollment_seq=expected_enrollment_seq,
                     expected_seat_id=seat["id"],
                     expected_seat_key_hash=key_hash,
                 )
@@ -2336,11 +3158,15 @@ class RoundtableStore:
                 )
                 return None
             authorized_controller_url = consulted_url
+            authorized_controller_id = decision.get("controller_id")
 
         now = _now()
+        now_iso = _iso(now)
         lease = _iso(now + timedelta(seconds=LEASE_SECONDS))
         expired_tx: list[dict[str, Any]] = []
         claim_error: Exception | None = None
+        enroll_event: dict[str, Any] | None = None
+        lineage_missing_event: dict[str, Any] | None = None
         claimed_payload: dict[str, Any] | None = None
         with self._tx() as connection:
             expired_tx = self._sweep_expired_seats(connection, now)
@@ -2356,7 +3182,7 @@ class RoundtableStore:
             key_err_tx = self._verify_seat_key_in_tx(seat_tx, key_hash)
             if key_err_tx is not None:
                 claim_error = key_err_tx
-            elif state_tx["stopped_all"]:
+            elif state_tx["stopped_all"] or state_tx["controller_stop_held"]:
                 claim_error = RoundtableLocked("Stop All is active. Agents are stopped until Resume All.")
             elif seat_tx is None:
                 claim_error = None
@@ -2369,6 +3195,49 @@ class RoundtableStore:
             elif state_tx["controller_enabled"] and state_tx["controller_url"] != authorized_controller_url:
                 # Controller settings changed while authorization was pending; do not claim without fresh approval.
                 claim_error = None
+            elif authorized_controller_url is not None and (
+                not state_tx["controller_enabled"]
+                or int(state_tx.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                or int(state_tx.get("stop_seq") or 0) != expected_stop_seq
+            ):
+                # Enrollment or Stop All state changed while authorization was pending; leave job pending.
+                claim_error = None
+                lineage_missing_event = {
+                    "action_name": "swarmlite.controller",
+                    "decision_code": "controller-enrollment-stale",
+                    "message": f"Ignored stale job-start approval for @{seat['slug']} after enrollment or stop change",
+                    "allowed": False,
+                    "payload": {
+                        "room_id": seat["room_id"],
+                        "seat_id": seat["id"],
+                        "job_id": pending_job_id,
+                        "controller_url": authorized_controller_url,
+                        "expected_enrollment_seq": expected_enrollment_seq,
+                        "current_enrollment_seq": int(state_tx.get("controller_enrollment_seq") or 0),
+                        "expected_stop_seq": expected_stop_seq,
+                        "current_stop_seq": int(state_tx.get("stop_seq") or 0),
+                    },
+                }
+            elif (
+                state_tx["controller_enabled"]
+                and authorized_controller_url is not None
+                and state_tx.get("controller_enrolled_url") == authorized_controller_url
+                and state_tx.get("controller_enrolled_instance_id") is not None
+                and authorized_controller_id is None
+            ):
+                claim_error = None
+                lineage_missing_event = {
+                    "action_name": "swarmlite.controller",
+                    "decision_code": "controller-lineage-missing",
+                    "message": f"Refused job start for @{seat['slug']}: controller approval omitted controller_id",
+                    "allowed": False,
+                    "payload": {
+                        "room_id": seat["room_id"],
+                        "seat_id": seat["id"],
+                        "job_id": pending_job_id,
+                        "controller_url": authorized_controller_url,
+                    },
+                }
             elif room is None or room["paused"]:
                 claim_error = None
             else:
@@ -2379,13 +3248,21 @@ class RoundtableStore:
                     (pending_job_id, seat["id"]),
                 ).fetchone()
                 if row is not None:
+                    if (
+                        state_tx["controller_enabled"]
+                        and authorized_controller_url is not None
+                        and authorized_controller_id is not None
+                    ):
+                        enroll_event = self._enroll_controller_in_tx(
+                            connection, state_tx, authorized_controller_url, authorized_controller_id, now_iso
+                        )
                     connection.execute(
                         """
                         UPDATE roundtable_jobs SET status = 'claimed', attempts = attempts + 1, claim_hash = ?,
                             lease_expires_at = ?, note = NULL, updated_at = ?
                         WHERE id = ?
                         """,
-                        (_hash(token), lease, _iso(now), row["id"]),
+                        (_hash(token), lease, now_iso, row["id"]),
                     )
                     trigger = connection.execute(
                         "SELECT * FROM roundtable_messages WHERE id = ?", (row["trigger_message_id"],)
@@ -2414,6 +3291,10 @@ class RoundtableStore:
                         },
                     }
         self._log_expired_seats(expired_tx)
+        if enroll_event is not None:
+            self._log_event(**enroll_event)
+        if lineage_missing_event is not None:
+            self._log_event(**lineage_missing_event)
         if claim_error is not None:
             raise claim_error
         return claimed_payload
@@ -2427,6 +3308,7 @@ class RoundtableStore:
         reason: str,
         notice: str,
         expected_controller_url: str | None = None,
+        expected_enrollment_seq: int | None = None,
         require_controller_unconfigured: bool = False,
         expected_seat_id: str | None = None,
         expected_seat_key_hash: str | None = None,
@@ -2442,13 +3324,17 @@ class RoundtableStore:
                 ).fetchone()
                 seat_auth_error = self._verify_seat_key_in_tx(seat_row, expected_seat_key_hash)
             if seat_auth_error is None:
-                if expected_controller_url is not None or require_controller_unconfigured:
+                if expected_controller_url is not None or expected_enrollment_seq is not None or require_controller_unconfigured:
                     state = self._read_swarmlite_state(connection)
                     if not state["controller_enabled"]:
                         return False
                     if require_controller_unconfigured and state["controller_url"] is not None:
                         return False
                     if expected_controller_url is not None and state["controller_url"] != expected_controller_url:
+                        return False
+                    if expected_enrollment_seq is not None and (
+                        int(state.get("controller_enrollment_seq") or 0) != expected_enrollment_seq
+                    ):
                         return False
                 updated = connection.execute(
                     """

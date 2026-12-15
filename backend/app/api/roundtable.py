@@ -133,6 +133,10 @@ class StopAllBody(BaseModel):
     reason: str | None = Field(default=None, max_length=200)
     source: str = Field(default="owner", max_length=32)
     requester: str | None = Field(default=None, max_length=60)
+    stop_id: str | None = Field(default=None, max_length=128)
+    stop_generation: int | None = Field(default=None, ge=1)
+    controller_id: str | None = Field(default=None, max_length=128)
+    revoke_seat_ids: list[str] | None = None
 
 
 class RevokeSeatBody(BaseModel):
@@ -208,7 +212,10 @@ def stop_all_agents(payload: StopAllBody | None = None) -> dict[str, Any]:
     reason = payload.reason if payload is not None else None
     source = payload.source if payload is not None else "owner"
     requester = payload.requester if payload is not None else None
-    return store().stop_all(reason=reason, source=source, requester=requester)
+    try:
+        return store().stop_all(reason=reason, source=source, requester=requester)
+    except (RoundtableError, RoundtableNotFound, RoundtableConflict, RoundtableForbidden, RoundtableLocked, RoundtableUnavailable) as error:
+        raise _fail(error) from error
 
 
 @owner.post("/swarmlite/stop-all")
@@ -216,12 +223,30 @@ def controller_stop_all_agents(payload: StopAllBody | None = None) -> dict[str, 
     reason = payload.reason if payload is not None else None
     source = payload.source if (payload is not None and payload.source != "owner") else "controller"
     requester = payload.requester if payload is not None else source
-    return store().stop_all(reason=reason, source=source, requester=requester)
+    stop_id = payload.stop_id if payload is not None else None
+    stop_generation = payload.stop_generation if payload is not None else None
+    controller_id = payload.controller_id if payload is not None else None
+    revoke_seat_ids = payload.revoke_seat_ids if payload is not None else None
+    try:
+        return store().stop_all(
+            reason=reason,
+            source=source,
+            requester=requester,
+            stop_id=stop_id,
+            stop_generation=stop_generation,
+            controller_id=controller_id,
+            revoke_seat_ids=revoke_seat_ids,
+        )
+    except (RoundtableError, RoundtableNotFound, RoundtableConflict, RoundtableForbidden, RoundtableLocked, RoundtableUnavailable) as error:
+        raise _fail(error) from error
 
 
 @owner.post("/resume-all")
 def resume_all_agents() -> dict[str, Any]:
-    return store().resume_all()
+    try:
+        return store().resume_all()
+    except (RoundtableError, RoundtableNotFound, RoundtableConflict, RoundtableForbidden, RoundtableLocked, RoundtableUnavailable) as error:
+        raise _fail(error) from error
 
 
 @owner.get("/activity")
