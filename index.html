@@ -73,7 +73,7 @@ footer{border-top:1px solid var(--line);padding-top:20px;font-size:.92rem;color:
   <a class="btn" id="pick-button" href="#downloads">See all downloads</a>
 </div>
 
-<p class="note"><b>These builds are unsigned.</b> Windows and macOS will warn you the first time you open the app. The steps under each download show how to get past the warning. Check the file against the <a href="https://github.com/sparkpit-labs/Sparkbot/releases/download/v0.0.01/SHA256SUMS.txt">published checksums</a> if you want to be sure it is the file built from this repository.</p>
+<p class="note"><b>These builds are unsigned.</b> On macOS, you will see a warning the first time you open the app; the steps under the macOS download show how to get past that warning. Check the file against the <a href="https://github.com/sparkpit-labs/Sparkbot/releases/download/v0.0.01/SHA256SUMS.txt">published checksums</a> if you want to be sure it is the file built from this repository. The v0.0.01 Windows installer is unsigned. Windows 11 Smart App Control may block it even when the download completes and the checksum matches. If Windows blocks the installer, keep your security settings enabled and wait for a signed Windows build. A matching checksum shows that the file matches the published download; it does not establish publisher trust.</p>
 
 <section id="downloads">
   <h2>Downloads</h2>
@@ -84,8 +84,8 @@ footer{border-top:1px solid var(--line);padding-top:20px;font-size:.92rem;color:
       <a class="btn" href="https://github.com/sparkpit-labs/Sparkbot/releases/download/v0.0.01/Sparkbot-Roundtable-v0.0.01-windows-x64-setup.exe">Download for Windows</a>
       <small>Windows 10 or 11, 64-bit. Installer (.exe), for your user only, no admin prompt.</small>
       <ol class="steps">
-        <li>Open the downloaded file.</li>
-        <li>If you see <b>Windows protected your PC</b>, click <b>More info</b>, then <b>Run anyway</b>.</li>
+        <li>Verify the downloaded file against the <a href="https://github.com/sparkpit-labs/Sparkbot/releases/download/v0.0.01/SHA256SUMS.txt">SHA-256 checksums</a>.</li>
+        <li>Open the downloaded file only if your normal Windows protections allow it. If Windows blocks the installer, stop and keep your security settings enabled.</li>
         <li>Open <b>Sparkbot Roundtable</b> from the Start menu.</li>
       </ol>
     </div>
